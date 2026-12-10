@@ -1,4 +1,4 @@
-"""Read and write LandXML 1.2 TIN surfaces, alignments, and plan features.
+"""Read and write LandXML 1.2 TIN surfaces, alignments (with design profiles), and plan features.
 
 Points are (north, east, z), matching LandXML's "N E Z" order in <P>, <Start>, <End>.
 Faces are 0-based index triples in memory and 1-based ids in the file.
@@ -128,6 +128,8 @@ class LandXMLAlignment:
             raise ValueError(f"alignment {name!r}: no horizontal elements")
         self.name = name
         self.elements = elements
+        self.profiles = []  # LandXMLProfile design profiles (<ProfAlign>) of this alignment, file order
+        self.profile = None  # the first of them, or None
         rows = []
         for el in elements:
             seg_rows = self._integrate(el, step)
@@ -224,6 +226,153 @@ class LandXMLAlignment:
         return stas, n, e
 
 
+class LandXMLProfile:
+    """Vertical alignment parsed from a LandXML ``<Profile><ProfAlign>``.
+
+    Same interface as ``rxlkit.roadxml.Profile``: ``elevation(sta)``, ``grades()``, ``vpis``. Supports ``<PVI>``,
+    ``<ParaCurve length>`` (symmetric parabola), ``<UnsymParaCurve lengthIn lengthOut>`` and ``<CircCurve>``
+    (true circular vertical curve from ``radius``, or from ``length`` as arc length when there is no radius).
+    Stations are the alignment's own stationing (station equations are not applied).
+    """
+
+    def __init__(self, name, vpis, alignment=""):
+        # vpis: [(station, elevation, kind, length_in, length_out, radius)]; kind "PVI"/"Para"/"Unsym"/"Circ"
+        self.name = name
+        self.alignment = alignment
+        if len(vpis) < 2:
+            raise ValueError(f"profile {name!r}: needs at least two PVIs")
+        if any(b[0] <= a[0] for a, b in zip(vpis, vpis[1:])):
+            raise ValueError(f"profile {name!r}: PVI stations must increase")
+        if vpis[0][2] != "PVI" or vpis[-1][2] != "PVI":
+            raise ValueError(f"profile {name!r}: first and last PVI cannot have a vertical curve")
+        self.vpis = [(s, z, li + lo) for s, z, _, li, lo, _ in vpis]  # like roadxml.Profile: (sta, z, length)
+        self._s = np.array([v[0] for v in vpis])
+        self._z = np.array([v[1] for v in vpis])
+        self._curves = []  # (bvc, evc, fn)
+        for i in range(1, len(vpis) - 1):
+            s, z, kind, li, lo, r = vpis[i]
+            if kind == "PVI":
+                continue
+            g1 = (z - vpis[i - 1][1]) / (s - vpis[i - 1][0])
+            g2 = (vpis[i + 1][1] - z) / (vpis[i + 1][0] - s)
+            if kind == "Circ":
+                bvc, evc, fn = self._circ(s, z, g1, g2, r, li + lo)
+            else:
+                bvc, evc, fn = s - li, s + lo, self._unsym(s, z, g1, g2, li, lo)
+            if evc <= bvc:
+                continue
+            if bvc < vpis[i - 1][0] - 1e-6 or evc > vpis[i + 1][0] + 1e-6:
+                raise ValueError(f"profile {name!r}: vertical curve at {s} extends past the adjacent PVI")
+            if self._curves and bvc < self._curves[-1][1] - 1e-6:
+                raise ValueError(f"profile {name!r}: vertical curve at {s} overlaps the previous curve")
+            self._curves.append((bvc, evc, fn))
+
+    @staticmethod
+    def _unsym(s, z, g1, g2, l1, l2):
+        """Two parabolas meeting below/above the PVI (symmetric when l1 == l2)."""
+        e = l1 * l2 * (g2 - g1) / (2.0 * (l1 + l2))  # middle ordinate at the PVI station
+        z_bvc, z_evc = z - g1 * l1, z + g2 * l2
+
+        def fn(st):
+            x = st - (s - l1)
+            y = (s + l2) - st
+            first = z_bvc + g1 * x + (e / (l1 * l1) if l1 else 0.0) * x * x
+            second = z_evc - g2 * y + (e / (l2 * l2) if l2 else 0.0) * y * y
+            return np.where(st <= s, first, second)
+        return fn
+
+    @staticmethod
+    def _circ(s, z, g1, g2, r, length):
+        a1, a2 = math.atan(g1), math.atan(g2)
+        d = a2 - a1
+        if abs(d) < 1e-12:
+            return s, s, None
+        if not r:
+            if not length:
+                return s, s, None
+            r = length / abs(d)
+        t = r * math.tan(abs(d) / 2.0)  # tangent length along each grade line
+        bs, bz = s - t * math.cos(a1), z - t * math.sin(a1)
+        es = s + t * math.cos(a2)
+        sign = 1.0 if d > 0 else -1.0  # sag: centre above the curve
+        cs, cz = bs - sign * r * math.sin(a1), bz + sign * r * math.cos(a1)
+
+        def fn(st):
+            return cz - sign * np.sqrt(np.maximum(r * r - (st - cs) ** 2, 0.0))
+        return bs, es, fn
+
+    @property
+    def start(self):
+        return float(self._s[0])
+
+    @property
+    def end(self):
+        return float(self._s[-1])
+
+    def elevation(self, sta):
+        s = np.asarray(sta, float)
+        if np.any(s < self._s[0] - 1e-6) or np.any(s > self._s[-1] + 1e-6):
+            raise ValueError(f"station outside profile {self._s[0]}..{self._s[-1]}")
+        z = np.atleast_1d(np.interp(s, self._s, self._z)).astype(float)
+        s1 = np.atleast_1d(s)
+        for bvc, evc, fn in self._curves:
+            m = (s1 >= bvc) & (s1 <= evc)
+            if np.any(m):
+                z[m] = fn(s1[m])
+        return float(z[0]) if np.ndim(sta) == 0 else z
+
+    def grades(self):
+        """[(station, elevation, grade in from previous PVI as a fraction or None)]."""
+        out = []
+        for i, (s, z, _) in enumerate(self.vpis):
+            g = None if i == 0 else (z - self.vpis[i - 1][1]) / (s - self.vpis[i - 1][0])
+            out.append((s, z, g))
+        return out
+
+
+def _read_prof_align(pa, alignment=""):
+    vpis = []
+    for el in pa:
+        tag = _local_tag(el)
+        if tag not in ("PVI", "ParaCurve", "UnsymParaCurve", "CircCurve") or not (el.text or "").strip():
+            continue
+        s, z = (float(x) for x in el.text.split()[:2])
+        if tag == "PVI":
+            vpis.append((s, z, "PVI", 0.0, 0.0, 0.0))
+        elif tag == "ParaCurve":
+            L = float(el.get("length", 0.0))
+            vpis.append((s, z, "Para" if L > 0 else "PVI", L / 2.0, L / 2.0, 0.0))
+        elif tag == "UnsymParaCurve":
+            li, lo = float(el.get("lengthIn", 0.0)), float(el.get("lengthOut", 0.0))
+            vpis.append((s, z, "Unsym" if li + lo > 0 else "PVI", li, lo, 0.0))
+        else:
+            L, r = float(el.get("length", 0.0)), float(el.get("radius", 0.0))
+            vpis.append((s, z, "Circ" if (L or r) else "PVI", L / 2.0, L / 2.0, r))
+    return LandXMLProfile(pa.get("name") or "", vpis, alignment)
+
+
+def read_profiles(path, alignment=None):
+    """Read every LandXML ``<ProfAlign>`` (design profile) in ``path``; ``alignment`` limits it to one alignment.
+
+    ``<ProfSurf>`` (existing-ground profiles) are not design profiles and are skipped.
+    """
+    root = ET.parse(path).getroot()
+    out = []
+    for aln in root.iter():
+        if _local_tag(aln) != "Alignment":
+            continue
+        name = aln.get("name") or ""
+        if alignment is not None and name != alignment:
+            continue
+        for prof in aln:
+            if _local_tag(prof) != "Profile":
+                continue
+            for pa in prof:
+                if _local_tag(pa) == "ProfAlign":
+                    out.append(_read_prof_align(pa, name))
+    return out
+
+
 def _direction_unit(root):
     """LandXML <Units> directionUnit ("radians", "decimal degrees", "grads"); default radians."""
     for el in root.iter():
@@ -269,6 +418,7 @@ def read_alignments(path, step=0.05):
     parabola, ...) differ by millimetres over typical lengths and are pinned to the file's ``<End>`` point.
     Geometry is taken from the Start/Center/End/PI points; ``dir`` attributes are only used for a spiral
     start tangent when there is no PI and no previous element.
+    Each alignment's design profiles (``<Profile><ProfAlign>``) are attached as ``.profiles``, the first as ``.profile``.
     """
     root = ET.parse(path).getroot()
     dir_unit = _direction_unit(root)
@@ -352,7 +502,11 @@ def read_alignments(path, step=0.05):
                                      n0=p0[0], e0=p0[1], az0=az0, end=(p1[0], p1[1])))
                 sta += length
         if elements:
-            out.append(LandXMLAlignment(name, elements, step=step))
+            a = LandXMLAlignment(name, elements, step=step)
+            a.profiles = [_read_prof_align(pa, name) for prof in aln if _local_tag(prof) == "Profile"
+                          for pa in prof if _local_tag(pa) == "ProfAlign"]
+            a.profile = a.profiles[0] if a.profiles else None
+            out.append(a)
     return out
 
 

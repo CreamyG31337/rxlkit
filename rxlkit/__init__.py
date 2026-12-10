@@ -2,11 +2,13 @@
 from .builder import build_rxl, write_rxl
 from .landxml import (
     LandXMLAlignment,
+    LandXMLProfile,
     PlanFeature,
     Surface,
     read_alignment,
     read_alignments,
     read_plan_features,
+    read_profiles,
     read_surface,
     read_surfaces,
     sample_segments,

@@ -16,18 +16,46 @@ def _out(path):
     return sys.stdout if path in (None, "-") else open(path, "w", encoding="utf-8")
 
 
+def _is_landxml(path):
+    return os.path.splitext(path)[1].lower() == ".xml"
+
+
+def _landxml_centreline(path, name):
+    """(alignment, profile) from a LandXML file; the named alignment, or the only one in the file."""
+    aln = landxml.read_alignment(path, name)
+    return aln, aln.profile
+
+
+def _print_vpis(profile, o):
+    print(f"VPIs ({profile.name}):" if getattr(profile, "name", "") else "VPIs:", file=o)
+    for s, z, g in profile.grades():
+        print(f"  {s:>12.4f}  {z:>9.4f}" + ("" if g is None else f"  grade in {100 * g:+.4f}%"), file=o)
+
+
 def cmd_info(a):
-    c = Corridor.load(a.rxl)
     o = _out(a.out)
+    if _is_landxml(a.rxl):
+        aln, prof = _landxml_centreline(a.rxl, a.alignment)
+        print(f"alignment: {aln.name}  {aln.start:.3f} to {aln.end:.3f}", file=o)
+        for el in aln.elements:
+            ks = (el["k0"],) if el["k0"] == el["k1"] else (el["k0"], el["k1"])
+            r = "" if not any(ks) else "  R " + " to ".join("inf" if k == 0 else f"{1 / abs(k):.3f}" for k in ks)
+            print(f"  {el['tag']:<7} from {el['s0']:>11.3f}  length {el['L']:>9.3f}{r}", file=o)
+        if prof is None:
+            print("no design profile (<ProfAlign>) in the file", file=o)
+        else:
+            _print_vpis(prof, o)
+            if len(aln.profiles) > 1:
+                print("other profiles (not used): " + ", ".join(p.name for p in aln.profiles[1:]), file=o)
+        return
+    c = Corridor.load(a.rxl)
     al = c.alignment
     print(f"corridor: {c.name}", file=o)
     print(f"alignment {al.start:.3f} to {al.end:.3f}; element ends, integrated vs file:", file=o)
     for tag, s0, dn, de in al.closure():
         print(f"  {tag:<11} from {s0:>11.3f}  dN {dn:+.4f}  dE {de:+.4f}", file=o)
     if c.profile:
-        print("VPIs:", file=o)
-        for s, z, g in c.profile.grades():
-            print(f"  {s:>12.4f}  {z:>9.4f}" + ("" if g is None else f"  grade in {100 * g:+.4f}%"), file=o)
+        _print_vpis(c.profile, o)
     print("templates (offset, elevation of each breakpoint, outward):", file=o)
     for s, L, R in c.templates.positions:
         if L is None:
@@ -43,7 +71,11 @@ def cmd_info(a):
 
 def cmd_points(a):
     """Station/offset of points from a P,N,E[,Z] CSV; with Z, also the difference from the profile."""
-    c = Corridor.load(a.rxl)
+    if _is_landxml(a.rxl):
+        aln, prof = _landxml_centreline(a.rxl, a.alignment)
+    else:
+        c = Corridor.load(a.rxl)
+        aln, prof = c.alignment, c.profile
     o = _out(a.out)
     rows = [r for r in csv.reader(open(a.csv, newline="", encoding="utf-8-sig")) if r and not r[0].startswith("#")]
     print(f"{'point':<10} {'station':>11} {'offset':>9} {'Z':>9} {'profile':>9} {'dZ':>8}", file=o)
@@ -52,10 +84,10 @@ def cmd_points(a):
             n, e = float(r[1]), float(r[2])
         except ValueError:
             continue  # header
-        s, off = c.alignment.station_offset(n, e)
+        s, off = aln.station_offset(n, e)
         line = f"{r[0]:<10} {s:>11.3f} {off:>+9.3f}"
-        if len(r) > 3 and r[3].strip() and c.profile:
-            z, zp = float(r[3]), c.profile.elevation(s)
+        if len(r) > 3 and r[3].strip() and prof is not None and prof.start <= s <= prof.end:
+            z, zp = float(r[3]), prof.elevation(s)
             line += f" {z:>9.3f} {zp:>9.3f} {z - zp:>+8.3f}"
         print(line, file=o)
 
@@ -202,12 +234,16 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="rxlkit", description="Trimble RoadXML corridor tools")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    q = sub.add_parser("info", help="alignment closure, VPIs and templates of an RXL")
-    q.add_argument("rxl"); q.add_argument("-o", "--out")
+    aln_help = "alignment name in a LandXML file with several"
+    q = sub.add_parser("info", help="alignment closure, VPIs and templates of an RXL (or alignment + VPIs of a "
+                       "LandXML .xml)")
+    q.add_argument("rxl"); q.add_argument("-o", "--out"); q.add_argument("--alignment", help=aln_help)
     q.set_defaults(fn=cmd_info)
 
-    q = sub.add_parser("points", help="station/offset (and dZ to profile) of points in a P,N,E[,Z] CSV")
+    q = sub.add_parser("points", help="station/offset (and dZ to profile) of points in a P,N,E[,Z] CSV, "
+                       "against an RXL or a LandXML alignment")
     q.add_argument("rxl"); q.add_argument("csv"); q.add_argument("-o", "--out")
+    q.add_argument("--alignment", help=aln_help)
     q.set_defaults(fn=cmd_points)
 
     q = sub.add_parser("walls", help="separate left and right wall TINs (LandXML)")

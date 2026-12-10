@@ -189,6 +189,14 @@ class Profile:
                     z[m] = zc
         return float(z) if np.ndim(sta) == 0 else z
 
+    @property
+    def start(self):
+        return float(self._s[0])
+
+    @property
+    def end(self):
+        return float(self._s[-1])
+
     def grades(self):
         """[(station, elevation, grade in from previous VPI as a fraction or None)]."""
         out = []

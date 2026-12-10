@@ -17,8 +17,8 @@ python -m rxlkit --help       # or run in place without installing (needs numpy)
 
 | Command | What it does |
 |---|---|
-| `rxlkit info corridor.rxl` | Shows the alignment, checking each element's integrated end against the file's end coordinate. Then lists the VPIs with grades, then every template position with each breakpoint's offset and elevation. Finally it lists template pairs less than 5 cm apart, which are modelled steps. |
-| `rxlkit points corridor.rxl points.csv` | Gives the station and offset of each point in a `P,N,E[,Z]` CSV. If a Z is given, it also gives the difference from the profile. Use it to check work points or stakeout against the alignment. |
+| `rxlkit info corridor.rxl` | Shows the alignment, checking each element's integrated end against the file's end coordinate. Then lists the VPIs with grades, then every template position with each breakpoint's offset and elevation. Finally it lists template pairs less than 5 cm apart, which are modelled steps. Given a LandXML `.xml`, it lists the alignment elements and the design profile's VPIs. |
+| `rxlkit points corridor.rxl points.csv` | Gives the station and offset of each point in a `P,N,E[,Z]` CSV. If a Z is given, it also gives the difference from the profile. Use it to check work points or stakeout against the alignment. Also takes a LandXML `.xml` alignment (Civil 3D, TBC export); the dZ is then from its first design profile (`<ProfAlign>`). `--alignment NAME` picks one when the file has several. |
 | `rxlkit channel corridor.rxl out.xml` | Builds one TIN of the whole cross-section, from the left edge to the right edge. |
 | `rxlkit walls corridor.rxl out_dir --prefix NAME` | Builds the left and right walls (toe to top) as two separate TINs. |
 | `rxlkit check surface.xml` | Runs the TIN validity checks (below) on every surface in a LandXML file. Exits 1 if any check fails. |
@@ -81,9 +81,12 @@ s = channel_surface(c, name="CHANNEL")
 print(tin.quality(s.points, s.faces))
 write_surfaces("channel.xml", [s])
 
-# LandXML <Alignment> reading (Line, Curve, Spiral) and <PlanFeature> writing
+# LandXML <Alignment> reading (Line, Curve, Spiral; design profile) and <PlanFeature> writing
 aln = read_alignment("alignment.xml")
 n, e = aln.point(125.0, 2.0)
+z = aln.profile.elevation(125.0)               # first <ProfAlign>; all of them in aln.profiles (None / [] if none)
+# PVI, ParaCurve, UnsymParaCurve (lengthIn/lengthOut) and CircCurve (true circle from radius) are supported;
+# ground profiles (<ProfSurf>) are skipped. rxlkit.landxml.read_profiles(path, alignment=None) reads them alone.
 write_plan_features("linework.xml", [PlanFeature("PF1", [[1000, 2000, 100], [1010, 2000, 99.9]], layer="UTILITIES")])
 
 # Station text (rounded before splitting: 999.996 -> "1+000.00"; unit=100 for "901+25" highway stationing)
