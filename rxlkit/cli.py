@@ -99,22 +99,34 @@ def cmd_walls(a):
         name = f"{a.prefix} - {label}" if a.prefix else label
         s = surfaces.wall_surface(c, side, step=a.step, name=name,
                                   desc=f"{label} of {c.name}, toe to top, from RXL templates")
+        feats = [] if a.no_linework else surfaces.wall_features(c, side, step=a.step, layer=f"{name} LINEWORK")
         path = os.path.join(a.out_dir, f"{name}.xml")
-        landxml.write_surfaces(path, [s], "rxlkit", f"From {c.name}")
-        _report(path, s)
+        landxml.write_surfaces(path, [s], "rxlkit", f"From {c.name}", features=feats, project_name=name)
+        if a.dxf:
+            dxf_feats = feats or surfaces.wall_features(c, side, step=a.step, layer=f"{name} LINEWORK")
+            landxml.write_dxf_features(os.path.join(a.out_dir, f"{name}.dxf"), dxf_feats)
+        _report(path, s, len(feats))
 
 
 def cmd_channel(a):
     c = Corridor.load(a.rxl)
     name = a.name or os.path.splitext(os.path.basename(a.out))[0]
     s = surfaces.channel_surface(c, step=a.step, name=name, desc=f"Full cross-section of {c.name}, from RXL templates")
-    landxml.write_surfaces(a.out, [s], "rxlkit", f"From {c.name}")
-    _report(a.out, s)
+    feats = [] if a.no_linework else surfaces.corridor_features(c, step=a.step, layer=f"{name} LINEWORK")
+    landxml.write_surfaces(a.out, [s], "rxlkit", f"From {c.name}", features=feats, project_name=name)
+    if a.dxf is not None:
+        dxf_path = a.dxf or (os.path.splitext(a.out)[0] + ".dxf")
+        dxf_feats = feats or surfaces.corridor_features(c, step=a.step, layer=f"{name} LINEWORK")
+        landxml.write_dxf_features(dxf_path, dxf_feats)
+        print(f"{dxf_path}: {len(dxf_feats)} 3D polylines")
+    _report(a.out, s, len(feats))
 
 
-def _report(path, s):
+def _report(path, s, n_features=0):
     q = tin.quality(s.points, s.faces)
-    print(f"{path}: {q['points']} points, {q['faces']} faces; " + ("TIN checks pass" if tin.quality_ok(q) else f"TIN CHECKS FAIL {q}"))
+    extra = f", {n_features} breaklines" if n_features else ""
+    print(f"{path}: {q['points']} points, {q['faces']} faces{extra}; " +
+          ("TIN checks pass" if tin.quality_ok(q) else f"TIN CHECKS FAIL {q}"))
 
 
 def cmd_check(a):
@@ -246,16 +258,21 @@ def main(argv=None):
     q.add_argument("--alignment", help=aln_help)
     q.set_defaults(fn=cmd_points)
 
-    q = sub.add_parser("walls", help="separate left and right wall TINs (LandXML)")
+    q = sub.add_parser("walls", help="separate left and right wall TINs (LandXML, with breakline linework)")
     q.add_argument("rxl"); q.add_argument("out_dir")
     q.add_argument("--prefix", default="", help="surface/file name prefix")
     q.add_argument("--left-label", default="LEFT WALL"); q.add_argument("--right-label", default="RIGHT WALL")
     q.add_argument("--step", type=float, default=0.5, help="sample spacing between templates (m)")
+    q.add_argument("--no-linework", action="store_true", help="omit embedded breaklines and PlanFeatures")
+    q.add_argument("--dxf", action="store_true", help="also write companion 3D DXF linework next to each XML")
     q.set_defaults(fn=cmd_walls)
 
-    q = sub.add_parser("channel", help="one TIN of the whole cross-section (LandXML)")
+    q = sub.add_parser("channel", help="one TIN of the whole cross-section (LandXML, with breakline linework)")
     q.add_argument("rxl"); q.add_argument("out"); q.add_argument("--name")
     q.add_argument("--step", type=float, default=0.5, help="sample spacing between templates (m)")
+    q.add_argument("--no-linework", action="store_true", help="omit embedded breaklines and PlanFeatures")
+    q.add_argument("--dxf", nargs="?", const="", default=None,
+                   help="also write 3D DXF linework (default: same path as out with .dxf)")
     q.set_defaults(fn=cmd_channel)
 
     q = sub.add_parser("check", help="TIN validity checks for every surface in a LandXML file")
