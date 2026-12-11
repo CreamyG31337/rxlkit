@@ -13,11 +13,12 @@ from .landxml import (
     read_surfaces,
     sample_segments,
     segment_length,
+    write_dxf_features,
     write_plan_features,
     write_surfaces,
 )
 from .roadxml import Alignment, Corridor, Profile, Templates
 from .stations import excel_sta_format, fmt_sta, parse_sta
-from .surfaces import channel_surface, wall_surface
+from .surfaces import channel_surface, corridor_features, wall_features, wall_surface
 
 __version__ = "0.1.0"
