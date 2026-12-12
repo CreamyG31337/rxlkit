@@ -8,7 +8,7 @@ import math
 
 import numpy as np
 
-from .landxml import Surface
+from .landxml import PlanFeature, Surface
 
 
 def _side_sign(side):
@@ -166,3 +166,103 @@ def channel_surface(corridor, step=0.5, step_gap=0.05, name="", desc=""):
             else:
                 tri(ia[i], ib[j], ib[j + 1]); j += 1
     return Surface(name, np.array(pts), np.array(faces, int), desc)
+
+
+def _applied_runs(corridor):
+    """Split corridor.templates.positions into contiguous runs of applied (non-None) templates."""
+    runs, cur = [], []
+    for pos in corridor.templates.positions:
+        if pos[1] is None:
+            if cur:
+                runs.append(cur)
+                cur = []
+        else:
+            cur.append(pos)
+    if cur:
+        runs.append(cur)
+    return runs
+
+
+def corridor_features(corridor, step=0.5, step_gap=0.05, layer="", include_cl=True):
+    """Extract longitudinal 3D breakline ``PlanFeature``s (CL + every template breakpoint) from a corridor.
+
+    Handles template gaps (``None`` positions), step changes where segment counts change between templates, and
+    feature code changes along a run without jumping across discontinuities.
+    """
+    layer_name = layer or f"{corridor.name or 'CORRIDOR'} LINEWORK"
+    # Detect codes shared by both sides so names stay unique (e.g. 'INVERT' -> 'L INVERT' / 'R INVERT')
+    l_codes = {seg[0] for p in corridor.templates.applied for seg in p[1] if seg[0]}
+    r_codes = {seg[0] for p in corridor.templates.applied for seg in p[2] if seg[0]}
+    shared = l_codes & r_codes
+
+    def feat_name(side, idx, code):
+        if not code:
+            return f"{side}{idx + 1}"
+        return f"{side} {code}" if code in shared else code
+
+    feats = []
+    for run in _applied_runs(corridor):
+        if len(run) < 2:
+            continue
+        # Centreline along the whole applied run
+        if include_cl and corridor.profile is not None:
+            cl_sta = _grid([p[0] for p in run], step, min_gap=step_gap)
+            cl_pts = np.array([corridor.xyz(s, 0.0, corridor.profile.elevation(s)) for s in cl_sta], dtype=float)
+            if len(cl_pts) >= 2:
+                feats.append(PlanFeature(name="CL", points=cl_pts, layer=layer_name, color="0,200,0"))
+
+        # Split each run into intervals where left/right segment counts match (interpolable spans)
+        for side, side_col in (("L", 1), ("R", 2)):
+            active = {}  # seg_idx -> (code, list[(n, e, z)])
+
+            def flush(idx):
+                if idx in active:
+                    code, pts = active.pop(idx)
+                    if len(pts) >= 2:
+                        feats.append(PlanFeature(
+                            name=feat_name(side, idx, code),
+                            points=np.array(pts, dtype=float),
+                            layer=layer_name,
+                            color="0,200,255" if side == "L" else "255,180,0",
+                        ))
+
+            for p0, p1 in zip(run, run[1:]):
+                s0, segs0 = p0[0], p0[side_col]
+                s1, segs1 = p1[0], p1[side_col]
+                if len(segs0) != len(segs1):
+                    for idx in list(active):
+                        flush(idx)
+                    continue
+                span_sta = _grid([s0, s1], step)
+                for idx in range(len(segs0)):
+                    code = segs0[idx][0]
+                    pts_span = [corridor.xyz(s, *corridor.side(s, side)[idx]) for s in span_sta]
+                    if idx in active and active[idx][0] == code:
+                        active[idx][1].extend(pts_span[1:])
+                    else:
+                        flush(idx)
+                        active[idx] = (code, pts_span)
+            for idx in sorted(active):
+                flush(idx)
+    return feats
+
+
+def wall_features(corridor, side, step=0.5, layer=""):
+    """Extract toe and top 3D breakline ``PlanFeature``s for one wall side (matches ``wall_surface``)."""
+    k = 1 if side == "L" else 2
+    applied = corridor.templates.applied
+    idx = [i for i, p in enumerate(applied) if len(p[k]) == 2]
+    if len(idx) < 2:
+        return []
+    tpl = [applied[i][0] for i in idx]
+    stations = _grid(tpl, step)
+    layer_name = layer or f"{corridor.name or 'CORRIDOR'} {side} WALL LINEWORK"
+    toe_pts, top_pts = [], []
+    for s in stations:
+        (to, tz), (po, pz) = corridor.side(s, side)
+        toe_pts.append(corridor.xyz(s, to, tz))
+        top_pts.append(corridor.xyz(s, po, pz))
+    return [
+        PlanFeature(name=f"{side} TOE", points=np.array(toe_pts, dtype=float), layer=layer_name, color="0,255,0"),
+        PlanFeature(name=f"{side} TOP", points=np.array(top_pts, dtype=float), layer=layer_name, color="255,80,80"),
+    ]

@@ -72,20 +72,145 @@ def read_surface(path, name=None, visible_only=True):
     return surfs[0]
 
 
-def write_surfaces(path, surfaces, application="rxlkit", app_desc=""):
-    """Write surfaces to a LandXML 1.2 file (metric units, CRLF line ends)."""
+def _project_layers_xml(features, project_name=""):
+    layers = {}
+    for f in features:
+        if f.layer and f.layer not in layers:
+            layers[f.layer] = f.color or "0,255,0"
+    if not (project_name or layers):
+        return []
+    out = [f'  <Project name={quoteattr(project_name or "PlanFeatures")} desc="">']
+    if layers:
+        out.append('    <Feature code="trimbleLayers">')
+        for lname, lcol in layers.items():
+            out += [
+                '      <Feature code="trimbleLayer">',
+                f'        <Property label="name" value={quoteattr(lname)} />',
+                f'        <Property label="color" value={quoteattr(lcol)} />',
+                '        <Property label="lineStyleName" value="Solid" />',
+                '        <Property label="lineWeight" value="0" />',
+                '      </Feature>',
+            ]
+        out.append('    </Feature>')
+    out.append('  </Project>')
+    return out
+
+
+def _plan_features_xml(features, dir_degrees=False):
+    out = ['  <PlanFeatures>']
+    for f in features:
+        out += [f'    <PlanFeature name={quoteattr(f.name)}>', '      <CoordGeom>']
+        sta = 0.0
+        if f.segments:
+            for seg in f.segments:
+                kind = seg["kind"].lower()
+                p0, p1 = seg["start"], seg["end"]
+                if kind == "line":
+                    L = float(seg.get("length", math.hypot(p1[0] - p0[0], p1[1] - p0[1])))
+                    out += [
+                        f'        <Line length="{L:.5f}" staStart="{sta:.5f}">',
+                        f'          <Start>{_fmt_pt(p0)}</Start>',
+                        f'          <End>{_fmt_pt(p1)}</End>',
+                        '        </Line>',
+                    ]
+                    sta += L
+                elif kind == "curve":
+                    rot = seg.get("rot", "cw").lower()
+                    pc = seg["center"]
+                    _, da, r = _curve_sweep(seg)
+                    rn0, re0 = p0[0] - pc[0], p0[1] - pc[1]
+                    rn1, re1 = p1[0] - pc[0], p1[1] - pc[1]
+                    L = float(seg.get("length", r * da))
+                    az0 = math.atan2(rn0, -re0) if rot == "cw" else math.atan2(-rn0, re0)
+                    az1 = math.atan2(rn1, -re1) if rot == "cw" else math.atan2(-rn1, re1)
+                    d0, d1 = _az_to_dir(az0), _az_to_dir(az1)
+                    if dir_degrees:
+                        d0, d1 = math.degrees(d0), math.degrees(d1)
+                    out += [
+                        f'        <Curve rot="{rot}" radius="{r:.5f}" length="{L:.5f}" '
+                        f'dirStart="{d0:.11f}" dirEnd="{d1:.11f}" '
+                        f'staStart="{sta:.5f}">',
+                        f'          <Start>{_fmt_pt(p0)}</Start>',
+                        f'          <Center>{_fmt_pt(pc)}</Center>',
+                        f'          <End>{_fmt_pt(p1)}</End>',
+                    ]
+                    if seg.get("pi") is not None:
+                        out.append(f'          <PI>{_fmt_pt(seg["pi"])}</PI>')
+                    out.append('        </Curve>')
+                    sta += L
+                else:
+                    raise ValueError(f"unsupported PlanFeature segment kind: {kind!r}")
+        else:
+            pts = np.asarray(f.points, dtype=float)
+            if pts.ndim != 2 or pts.shape[1] not in (2, 3) or len(pts) < 2:
+                raise ValueError(f"PlanFeature {f.name!r}: expected (n>=2, 2|3) points")
+            seq = list(pts)
+            if f.closed and math.hypot(seq[0][0] - seq[-1][0], seq[0][1] - seq[-1][1]) > 1e-9:
+                seq.append(seq[0])
+            for p0, p1 in zip(seq[:-1], seq[1:]):
+                L = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                if L < 1e-9:
+                    continue
+                out += [
+                    f'        <Line length="{L:.5f}" staStart="{sta:.5f}">',
+                    f'          <Start>{_fmt_pt(p0)}</Start>',
+                    f'          <End>{_fmt_pt(p1)}</End>',
+                    '        </Line>',
+                ]
+                sta += L
+        out.append('      </CoordGeom>')
+        if f.layer or f.color:
+            out.append('      <Feature code="trimbleCADProperties">')
+            if f.layer:
+                out.append(f'        <Property label="layer" value={quoteattr(f.layer)} />')
+            if f.color:
+                out.append(f'        <Property label="color" value={quoteattr(f.color)} />')
+            out.append('      </Feature>')
+        out.append('    </PlanFeature>')
+    out.append('  </PlanFeatures>')
+    return out
+
+
+def _feature_points_3d(f):
+    pts = sample_segments(f.segments, arc_step=0.25) if f.segments else np.asarray(f.points, dtype=float)
+    if pts.ndim != 2 or pts.shape[1] not in (2, 3) or len(pts) < 2:
+        raise ValueError(f"PlanFeature {f.name!r}: expected (n>=2, 2|3) points")
+    if pts.shape[1] == 2:
+        pts = np.column_stack([pts, np.zeros(len(pts))])
+    if f.closed and math.hypot(pts[0, 0] - pts[-1, 0], pts[0, 1] - pts[-1, 1]) > 1e-9:
+        pts = np.vstack([pts, pts[0]])
+    return pts
+
+
+def write_surfaces(path, surfaces, application="rxlkit", app_desc="", features=None, project_name=""):
+    """Write surfaces to a LandXML 1.2 file (metric units, CRLF line ends).
+
+    When ``features`` (a list of ``PlanFeature``) is given, also embeds them as ``<SourceData><Breaklines>``
+    inside each surface and as top-level ``<PlanFeatures>`` (with TBC layer definitions in ``<Project>``).
+    """
+    feats = list(features) if features else []
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
            '<LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2" version="1.2" '
-           f'date="{date.today().isoformat()}" time="00:00:00">',
-           '  <Units><Metric areaUnit="squareMeter" linearUnit="meter" volumeUnit="cubicMeter" '
-           'temperatureUnit="celsius" pressureUnit="milliBars" angularUnit="decimal degrees" '
-           'directionUnit="decimal degrees"/></Units>',
-           f'  <Application name={quoteattr(application)} desc={quoteattr(app_desc)}/>',
-           '  <Surfaces>']
+           f'date="{date.today().isoformat()}" time="00:00:00">']
+    if feats or project_name:
+        out += _project_layers_xml(feats, project_name or (surfaces[0].name if surfaces else ""))
+    out += ['  <Units><Metric areaUnit="squareMeter" linearUnit="meter" volumeUnit="cubicMeter" '
+            'temperatureUnit="celsius" pressureUnit="milliBars" angularUnit="decimal degrees" '
+            'directionUnit="decimal degrees"/></Units>',
+            f'  <Application name={quoteattr(application)} desc={quoteattr(app_desc)}/>',
+            '  <Surfaces>']
     for s in surfaces:
-        out += [f'    <Surface name={quoteattr(s.name)} desc={quoteattr(s.desc)}>',
-                '      <Definition surfType="TIN">',
-                '        <Pnts>']
+        out.append(f'    <Surface name={quoteattr(s.name)} desc={quoteattr(s.desc)}>')
+        if feats:
+            out += ['      <SourceData>', '        <Breaklines>']
+            for f in feats:
+                pts = _feature_points_3d(f)
+                plist = " ".join(f"{n:.4f} {e:.4f} {0.0 if math.isnan(z) else z:.4f}" for n, e, z in pts)
+                out += [f'          <Breakline brkType="standard" name={quoteattr(f.name)}>',
+                        f'            <PntList3D>{plist}</PntList3D>',
+                        '          </Breakline>']
+            out += ['        </Breaklines>', '      </SourceData>']
+        out += ['      <Definition surfType="TIN">', '        <Pnts>']
         out += [f'          <P id="{i}">{n:.4f} {e:.4f} {z:.4f}</P>' for i, (n, e, z) in enumerate(s.points, 1)]
         out += ['        </Pnts>', '        <Faces>']
         out += [f'          <F>{a + 1} {b + 1} {c + 1}</F>' for a, b, c in s.faces]
@@ -95,7 +220,10 @@ def write_surfaces(path, surfaces, application="rxlkit", app_desc=""):
                     f'          <Property label="color" value={quoteattr(s.color)} />',
                     '        </Feature>']
         out += ['      </Definition>', '    </Surface>']
-    out += ['  </Surfaces>', '</LandXML>']
+    out.append('  </Surfaces>')
+    if feats:
+        out += _plan_features_xml(feats, dir_degrees=True)
+    out.append('</LandXML>')
     with open(path, "w", encoding="utf-8", newline="\r\n") as fh:
         fh.write("\n".join(out) + "\n")
 
@@ -529,104 +657,75 @@ def _fmt_pt(pt):
 
 def write_plan_features(path, features, application="rxlkit", app_desc="", project_name=""):
     """Write ``PlanFeature`` linework to a TBC-compatible LandXML 1.2 ``<PlanFeatures>`` file."""
-    layers = {}
-    for f in features:
-        if f.layer and f.layer not in layers:
-            layers[f.layer] = f.color or "0,255,0"
-
     out = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2" version="1.2" '
         f'date="{date.today().isoformat()}" time="00:00:00">',
     ]
-    if project_name or layers:
-        out.append(f'  <Project name={quoteattr(project_name or "PlanFeatures")} desc="">')
-        if layers:
-            out.append('    <Feature code="trimbleLayers">')
-            for lname, lcol in layers.items():
-                out += [
-                    '      <Feature code="trimbleLayer">',
-                    f'        <Property label="name" value={quoteattr(lname)} />',
-                    f'        <Property label="color" value={quoteattr(lcol)} />',
-                    '        <Property label="lineStyleName" value="Solid" />',
-                    '        <Property label="lineWeight" value="0" />',
-                    '      </Feature>',
-                ]
-            out.append('    </Feature>')
-        out.append('  </Project>')
+    out += _project_layers_xml(features, project_name)
     out += [
         '  <Units><Metric areaUnit="squareMeter" linearUnit="meter" volumeUnit="cubicMeter" '
         'temperatureUnit="celsius" pressureUnit="milliBars" angularUnit="radians" '
         'directionUnit="radians"/></Units>',
         f'  <Application name={quoteattr(application)} desc={quoteattr(app_desc)}/>',
-        '  <PlanFeatures>',
     ]
-    for f in features:
-        out += [f'    <PlanFeature name={quoteattr(f.name)}>', '      <CoordGeom>']
-        sta = 0.0
-        if f.segments:
-            for seg in f.segments:
-                kind = seg["kind"].lower()
-                p0, p1 = seg["start"], seg["end"]
-                if kind == "line":
-                    L = float(seg.get("length", math.hypot(p1[0] - p0[0], p1[1] - p0[1])))
-                    out += [
-                        f'        <Line length="{L:.5f}" staStart="{sta:.5f}">',
-                        f'          <Start>{_fmt_pt(p0)}</Start>',
-                        f'          <End>{_fmt_pt(p1)}</End>',
-                        '        </Line>',
-                    ]
-                    sta += L
-                elif kind == "curve":
-                    rot = seg.get("rot", "cw").lower()
-                    pc = seg["center"]
-                    _, da, r = _curve_sweep(seg)
-                    rn0, re0 = p0[0] - pc[0], p0[1] - pc[1]
-                    rn1, re1 = p1[0] - pc[0], p1[1] - pc[1]
-                    L = float(seg.get("length", r * da))
-                    az0 = math.atan2(rn0, -re0) if rot == "cw" else math.atan2(-rn0, re0)
-                    az1 = math.atan2(rn1, -re1) if rot == "cw" else math.atan2(-rn1, re1)
-                    out += [
-                        f'        <Curve rot="{rot}" radius="{r:.5f}" length="{L:.5f}" '
-                        f'dirStart="{_az_to_dir(az0):.11f}" dirEnd="{_az_to_dir(az1):.11f}" '
-                        f'staStart="{sta:.5f}">',
-                        f'          <Start>{_fmt_pt(p0)}</Start>',
-                        f'          <Center>{_fmt_pt(pc)}</Center>',
-                        f'          <End>{_fmt_pt(p1)}</End>',
-                    ]
-                    if seg.get("pi") is not None:
-                        out.append(f'          <PI>{_fmt_pt(seg["pi"])}</PI>')
-                    out.append('        </Curve>')
-                    sta += L
-                else:
-                    raise ValueError(f"unsupported PlanFeature segment kind: {kind!r}")
-        else:
-            pts = np.asarray(f.points, dtype=float)
-            if pts.ndim != 2 or pts.shape[1] not in (2, 3) or len(pts) < 2:
-                raise ValueError(f"PlanFeature {f.name!r}: expected (n>=2, 2|3) points")
-            seq = list(pts)
-            if f.closed and math.hypot(seq[0][0] - seq[-1][0], seq[0][1] - seq[-1][1]) > 1e-9:
-                seq.append(seq[0])
-            for p0, p1 in zip(seq[:-1], seq[1:]):
-                L = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-                out += [
-                    f'        <Line length="{L:.5f}" staStart="{sta:.5f}">',
-                    f'          <Start>{_fmt_pt(p0)}</Start>',
-                    f'          <End>{_fmt_pt(p1)}</End>',
-                    '        </Line>',
-                ]
-                sta += L
-        out.append('      </CoordGeom>')
-        if f.layer or f.color:
-            out.append('      <Feature code="trimbleCADProperties">')
-            if f.layer:
-                out.append(f'        <Property label="layer" value={quoteattr(f.layer)} />')
-            if f.color:
-                out.append(f'        <Property label="color" value={quoteattr(f.color)} />')
-            out.append('      </Feature>')
-        out.append('    </PlanFeature>')
-    out += ['  </PlanFeatures>', '</LandXML>']
+    out += _plan_features_xml(features, dir_degrees=False)
+    out.append('</LandXML>')
     with open(path, "w", encoding="utf-8", newline="\r\n") as fh:
+        fh.write("\n".join(out) + "\n")
+
+
+_ACI_PALETTE = (
+    (1, (255, 0, 0)), (2, (255, 255, 0)), (3, (0, 255, 0)),
+    (4, (0, 255, 255)), (5, (0, 0, 255)), (6, (255, 0, 255)),
+    (7, (255, 255, 255)), (30, (255, 165, 0)), (8, (128, 128, 128)),
+)
+
+
+def _rgb_to_aci(color_str):
+    """Map an 'R,G,B' string to the nearest standard AutoCAD Color Index (default 7 = white)."""
+    if not color_str:
+        return 7
+    try:
+        r, g, b = (int(x.strip()) for x in color_str.split(",")[:3])
+    except ValueError:
+        return 7
+    return min(_ACI_PALETTE, key=lambda c: (c[1][0] - r) ** 2 + (c[1][1] - g) ** 2 + (c[1][2] - b) ** 2)[0]
+
+
+def write_dxf_features(path, features):
+    """Write ``PlanFeature`` linework as 3D POLYLINEs in a metric ASCII DXF (R12, zero external deps)."""
+    layers = {}
+    for f in features:
+        lname = f.layer or "0"
+        if lname not in layers:
+            layers[lname] = _rgb_to_aci(f.color)
+    out = [
+        "0", "SECTION", "2", "HEADER",
+        "9", "$ACADVER", "1", "AC1009",
+        "9", "$MEASUREMENT", "70", "1",
+        "0", "ENDSEC",
+        "0", "SECTION", "2", "TABLES",
+        "0", "TABLE", "2", "LAYER", "70", str(len(layers)),
+    ]
+    for lname, aci in layers.items():
+        out += ["0", "LAYER", "2", lname, "70", "0", "62", str(aci), "6", "CONTINUOUS"]
+    out += ["0", "ENDTAB", "0", "ENDSEC", "0", "SECTION", "2", "ENTITIES"]
+    for f in features:
+        pts = _feature_points_3d(f)
+        lname = f.layer or "0"
+        aci = _rgb_to_aci(f.color)
+        flags = 9 if f.closed else 8  # bit 3 (8) = 3D polyline, bit 0 (1) = closed
+        out += [
+            "0", "POLYLINE", "8", lname, "62", str(aci),
+            "66", "1", "10", "0.0", "20", "0.0", "30", "0.0", "70", str(flags),
+        ]
+        for n, e, z in pts:
+            zv = 0.0 if math.isnan(z) else z
+            out += ["0", "VERTEX", "8", lname, "10", f"{e:.5f}", "20", f"{n:.5f}", "30", f"{zv:.5f}", "70", "32"]
+        out += ["0", "SEQEND", "8", lname]
+    out += ["0", "ENDSEC", "0", "EOF"]
+    with open(path, "w", encoding="ascii", errors="replace", newline="\r\n") as fh:
         fh.write("\n".join(out) + "\n")
 
 
