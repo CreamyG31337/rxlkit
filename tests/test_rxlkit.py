@@ -204,6 +204,65 @@ class BuilderTest(unittest.TestCase):
             self.assertEqual(main(["check", xml]), 0)
             self.assertEqual(main(["verify", rxl, xml]), 0)
 
+    def test_tbc_startpoint_and_vertical_parabola_schema(self):
+        # Verify TBC RoadXML 6.4 required elements: HorizontalAlignment/StartPoint (without which TBC imports at 0N,0E)
+        # and VerticalParabola (instead of SymmetricParabola inside VerticalPoint).
+        spec = {
+            "name": "TBC SCHEMA TEST",
+            "horizontal": {
+                "start_station": 100.0,
+                "pis": [
+                    {"north": 1000.0, "east": 2000.0},
+                    {"north": 1060.0, "east": 2060.0, "radius": 25.0},
+                    {"north": 1120.0, "east": 2040.0},
+                ],
+            },
+            "vertical": {
+                "vpis": [
+                    {"station": 100.0, "elevation": 50.0},
+                    {"station": 140.0, "elevation": 54.0, "length": 20.0},  # crest: +10% to -5% -> SagSummitPoint
+                    {"station": 180.0, "elevation": 52.0, "length": 10.0},  # same-sign: -5% to -10% -> no SagSummitPoint
+                    {"station": 210.0, "elevation": 49.0},
+                ],
+            },
+            "templates": {"records": {}, "positions": []},
+        }
+        root = ET.fromstring(build_rxl(spec))
+        ha = root.find("HorizontalAlignment")
+        sp = ha.find("StartPoint")
+        self.assertIsNotNone(sp)
+        self.assertEqual(sp.findtext("KeyinMethod"), "UserDefinedCoordinates")
+        self.assertAlmostEqual(float(sp.findtext("StartStation")), 100.0)
+        self.assertAlmostEqual(float(sp.findtext("StartCoordinate/North")), 1000.0)
+        self.assertAlmostEqual(float(sp.findtext("StartCoordinate/East")), 2000.0)
+        self.assertGreater(float(ha.findtext("EndStation")), 100.0)
+
+        va = root.find("VerticalAlignment")
+        parabs = va.findall("VerticalParabola")
+        self.assertEqual(len(parabs), 2)
+        self.assertEqual(len(va.findall("VerticalPoint")), 2)
+        # First parabola changes grade sign (+10% -> -5%): must carry SagSummitPoint at x = 10/(15/20) = 13.3333 m
+        ssp = parabs[0].find("SagSummitPoint")
+        self.assertIsNotNone(ssp)
+        self.assertAlmostEqual(float(ssp.findtext("Station")), 130.0 + 40.0 / 3.0, places=5)
+        self.assertAlmostEqual(float(parabs[0].findtext("KFactor")), 20.0 / 15.0, places=5)
+        # Second parabola stays negative (-5% -> -10%): no SagSummitPoint
+        self.assertIsNone(parabs[1].find("SagSummitPoint"))
+        self.assertAlmostEqual(float(parabs[1].findtext("KFactor")), 10.0 / 5.0, places=5)
+
+        # Round-trip through Corridor/Profile reader
+        c = Corridor(root)
+        self.assertEqual(len(c.profile.vpis), 4)
+        self.assertAlmostEqual(c.profile.elevation(140.0), 53.625, places=5)
+        self.assertAlmostEqual(c.profile.elevation(180.0), 51.9375, places=5)
+
+    def test_unknown_vertical_element_raises(self):
+        root = ET.fromstring(synthetic.rxl_text())
+        va = root.find("VerticalAlignment")
+        va.append(ET.Element("VerticalArc"))
+        with self.assertRaises(NotImplementedError):
+            Corridor(root)
+
 
 if __name__ == "__main__":
     unittest.main()

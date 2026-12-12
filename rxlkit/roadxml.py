@@ -2,7 +2,7 @@
 
 Supported subset (anything else raises NotImplementedError rather than being silently misread):
 - Horizontal: Straight, Arc, EntrySpiral, ExitSpiral (clothoid; a spiral may join two arcs).
-- Vertical: VPIs with optional SymmetricParabola vertical curves.
+- Vertical: VPIs with optional VerticalParabola (TBC RoadXML 6.4) or SymmetricParabola vertical curves.
 - Templates: DistanceAndVerticalDistance segments; ApplyTemplates of Type UserDefined or None.
   Superelevation, widening and rollover are not applied.
 
@@ -136,17 +136,31 @@ class Alignment:
 
 
 class Profile:
-    """Vertical alignment from VPIs, with optional SymmetricParabola vertical curves."""
+    """Vertical alignment from VPIs, with optional VerticalParabola / SymmetricParabola vertical curves."""
 
-    ALLOWED = {"KeyinMethod", "IntersectionPoint", "GradeIn", "GradeOut", "SymmetricParabola"}
+    ALLOWED_POINT = {"KeyinMethod", "IntersectionPoint", "GradeIn", "GradeOut", "SymmetricParabola"}
+    ALLOWED_PARABOLA = {
+        "KeyinMethod", "IntersectionPoint", "Length", "StartPoint", "EndPoint",
+        "SagSummitPoint", "GradeIn", "GradeOut", "KFactor",
+    }
 
     def __init__(self, va):
         self.vpis = []  # (station, elevation, curve_length)
-        for v in va.findall("VerticalPoint"):
-            extra = {c.tag for c in v} - self.ALLOWED
-            if extra:
-                raise NotImplementedError(f"vertical point with {sorted(extra)} (not supported)")
-            lvc = _f(v, "SymmetricParabola/Length") or 0.0
+        for v in va:
+            if v.tag in ("StartStation", "EndStation"):
+                continue
+            if v.tag == "VerticalPoint":
+                extra = {c.tag for c in v} - self.ALLOWED_POINT
+                if extra:
+                    raise NotImplementedError(f"vertical point with {sorted(extra)} (not supported)")
+                lvc = _f(v, "SymmetricParabola/Length") or 0.0
+            elif v.tag == "VerticalParabola":
+                extra = {c.tag for c in v} - self.ALLOWED_PARABOLA
+                if extra:
+                    raise NotImplementedError(f"vertical parabola with {sorted(extra)} (not supported)")
+                lvc = _f(v, "Length") or 0.0
+            else:
+                raise NotImplementedError(f"vertical element {v.tag}")
             if lvc < 0:
                 raise ValueError(f"negative vertical curve length {lvc}")
             self.vpis.append((_f(v, "IntersectionPoint/Station"), _f(v, "IntersectionPoint/Elevation"), lvc))
