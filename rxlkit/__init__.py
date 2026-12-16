@@ -24,7 +24,7 @@ from .junctions import (
     structure_layer_surfaces,
     trim_rxl,
 )
-from .roadxml import Alignment, Corridor, Profile, Templates
+from .roadxml import Alignment, Corridor, Profile, Segment, Templates
 from .stations import excel_sta_format, fmt_sta, parse_sta
 from .surfaces import channel_surface, corridor_features, wall_features, wall_surface
 

@@ -222,20 +222,43 @@ def build_rxl(spec):
         out += ['  <TemplateRecord>', f'    <Name>{escape(tname)}</Name>']
         for seg in segs:
             code = escape(seg.get("code", ""))
-            h = float(seg["h"])
-            v = float(seg["v"])
-            out += [
-                '    <DistanceAndVerticalDistance>',
-                f'      <Code>{code}</Code>',
-                '      <ApplySuperelevation>false</ApplySuperelevation>',
-                '      <ApplyWidening>false</ApplyWidening>',
-                f'      <HorizontalDistance>{h:.8f}</HorizontalDistance>',
-                f'      <VerticalDistance>{v:.8f}</VerticalDistance>',
-                '      <ApplyRollover>false</ApplyRollover>',
-                '      <RolloverGrade />',
-                '      <CreateGap>false</CreateGap>',
-                '    </DistanceAndVerticalDistance>',
-            ]
+            gap_str = "true" if seg.get("gap") else "false"
+            if "slope" in seg or "ratio" in seg:
+                h = float(seg["h"])
+                if "slope" in seg:
+                    slope_pct = float(seg["slope"])
+                else:
+                    ratio = float(seg["ratio"])
+                    if abs(ratio) < 1e-12:
+                        raise ValueError(f"ratio cannot be zero in template {tname}")
+                    slope_pct = 100.0 / ratio
+                out += [
+                    '    <CrossSlopeAndOffset>',
+                    f'      <Code>{code}</Code>',
+                    '      <ApplySuperelevation>false</ApplySuperelevation>',
+                    '      <ApplyWidening>false</ApplyWidening>',
+                    f'      <HorizontalDistance>{h:.8f}</HorizontalDistance>',
+                    f'      <CrossSlope>{slope_pct:.8f}</CrossSlope>',
+                    '      <ApplyRollover>false</ApplyRollover>',
+                    '      <RolloverGrade />',
+                    f'      <CreateGap>{gap_str}</CreateGap>',
+                    '    </CrossSlopeAndOffset>',
+                ]
+            else:
+                h = float(seg["h"])
+                v = float(seg["v"])
+                out += [
+                    '    <DistanceAndVerticalDistance>',
+                    f'      <Code>{code}</Code>',
+                    '      <ApplySuperelevation>false</ApplySuperelevation>',
+                    '      <ApplyWidening>false</ApplyWidening>',
+                    f'      <HorizontalDistance>{h:.8f}</HorizontalDistance>',
+                    f'      <VerticalDistance>{v:.8f}</VerticalDistance>',
+                    '      <ApplyRollover>false</ApplyRollover>',
+                    '      <RolloverGrade />',
+                    f'      <CreateGap>{gap_str}</CreateGap>',
+                    '    </DistanceAndVerticalDistance>',
+                ]
         out.append('  </TemplateRecord>')
 
     positions = tpl.get("positions", [])
