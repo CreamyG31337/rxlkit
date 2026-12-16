@@ -1,9 +1,20 @@
 """Synthetic tests for Phase 3.1: key_stations API and unified SOE report."""
 import csv
+import json
 from pathlib import Path
 import pytest
 
-from rxlkit import Corridor, cli, key_stations, soe_rows, write_rxl, write_soe_csv
+from rxlkit import (
+    Corridor,
+    cli,
+    corridor_definition,
+    format_definition_text,
+    key_stations,
+    soe_rows,
+    write_definition_report,
+    write_rxl,
+    write_soe_csv,
+)
 
 
 def _full_corridor_spec():
@@ -108,3 +119,38 @@ def test_soe_rows_and_csv_and_cli(tmp_path: Path, capsys):
     captured = capsys.readouterr().out
     assert "0+100.00" in captured
     assert "HIGH" in captured
+
+
+def test_corridor_definition_report_md_json_xlsx_and_cli(tmp_path: Path):
+    rxl_path = tmp_path / "full.rxl"
+    write_rxl(rxl_path, _full_corridor_spec())
+    cor = Corridor.load(rxl_path)
+
+    defn = corridor_definition(cor)
+    assert defn["name"] == "SOE_ROAD"
+    assert [r["tag"] for r in defn["horizontal"]] == ["Straight", "EntrySpiral", "Arc", "ExitSpiral", "Straight"]
+    assert defn["horizontal"][1]["a_param"] == pytest.approx((50.0 * 20.0) ** 0.5, abs=1e-3)
+    assert defn["vertical"][1]["k_factor"] == pytest.approx(40.0 / 8.0, abs=1e-3)
+    assert defn["vertical"][1]["extrema_type"] == "HIGH"
+    assert len(defn["superelevation"]) == 3
+
+    md_text = format_definition_text(defn)
+    assert "# Corridor Definition Report: SOE_ROAD" in md_text
+    assert "EntrySpiral" in md_text
+    assert "HIGH @ 180.00" in md_text
+
+    # Write .md, .json, and .xlsx via write_definition_report + CLI
+    md_path = tmp_path / "defn.md"
+    json_path = tmp_path / "defn.json"
+    xlsx_path = tmp_path / "defn.xlsx"
+    write_definition_report(cor, md_path)
+    write_definition_report(cor, json_path)
+    assert md_path.exists()
+    assert json.loads(json_path.read_text(encoding="utf-8"))["name"] == "SOE_ROAD"
+
+    rc = cli.main(["info", str(rxl_path), "--report", str(xlsx_path)])
+    assert rc == 0
+    assert xlsx_path.exists()
+    import openpyxl
+    wb = openpyxl.load_workbook(xlsx_path)
+    assert set(wb.sheetnames) == {"Summary", "Horizontal", "Vertical", "Templates", "Superelevation"}

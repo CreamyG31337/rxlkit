@@ -49,6 +49,10 @@ def cmd_info(a):
                 print("other profiles (not used): " + ", ".join(p.name for p in aln.profiles[1:]), file=o)
         return
     c = Corridor.load(a.rxl)
+    if getattr(a, "report", None):
+        reports.write_definition_report(c, a.report, sta_group=getattr(a, "sta_group", 1000))
+        print(f"wrote definition report: {a.report}")
+        return
     al = c.alignment
     print(f"corridor: {c.name}", file=o)
     print(f"alignment {al.start:.3f} to {al.end:.3f}; element ends, integrated vs file:", file=o)
@@ -310,6 +314,8 @@ def main(argv=None):
     q = sub.add_parser("info", help="alignment closure, VPIs and templates of an RXL (or alignment + VPIs of a "
                        "LandXML .xml)")
     q.add_argument("rxl"); q.add_argument("-o", "--out"); q.add_argument("--alignment", help=aln_help)
+    q.add_argument("--report", help="write formatted Corridor Definition Report (.md, .txt, .json, or .xlsx)")
+    q.add_argument("--sta-group", type=int, default=1000, help="station grouping for --report (default 1000)")
     q.set_defaults(fn=cmd_info)
 
     q = sub.add_parser("points", help="station/offset (and dZ to profile) of points in a P,N,E[,Z] CSV, "

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import math
 from pathlib import Path
 from typing import Iterable
@@ -217,3 +218,239 @@ def write_soe_csv(path, rows: list[dict]) -> None:
         w.writeheader()
         for r in rows:
             w.writerow(r)
+
+
+def corridor_definition(corridor, *, sta_group: int = 1000, decimals: int = 2) -> dict:
+    """Build a complete structured Corridor Definition Report dict covering HAL geometry,
+    VAL VPIs/vertical curves/K-factors/extrema, template schedule, and superelevation table."""
+    al = corridor.alignment
+    closures = {(tag, round(s0, 6)): math.hypot(dn, de) for tag, s0, dn, de in al.closure()}
+
+    hal_rows = []
+    for el in al.elements:
+        s0 = float(el["s0"])
+        L = float(el["L"])
+        s1 = s0 + L
+        n0, e0, az0 = al.at(s0)
+        n1, e1, az1 = al.at(s1)
+        k0, k1 = float(el["k0"]), float(el["k1"])
+        k_max = k1 if abs(k1) >= abs(k0) else k0
+        radius = None if abs(k_max) < 1e-12 else round(1.0 / abs(k_max), 4)
+        direction = None if abs(k_max) < 1e-12 else ("Right" if k_max > 0 else "Left")
+        a_param = None
+        if el["tag"] in ("EntrySpiral", "ExitSpiral") and radius is not None:
+            a_param = round(math.sqrt(radius * L), 4)
+        hal_rows.append({
+            "tag": el["tag"],
+            "start_station": round(s0, 4),
+            "end_station": round(s1, 4),
+            "start_fmt": fmt_sta(s0, decimals, sta_group),
+            "end_fmt": fmt_sta(s1, decimals, sta_group),
+            "length": round(L, 4),
+            "start_az_deg": round(math.degrees(az0) % 360.0, 4),
+            "end_az_deg": round(math.degrees(az1) % 360.0, 4),
+            "radius": radius,
+            "direction": direction,
+            "a_param": a_param,
+            "start_n": round(float(n0), 4),
+            "start_e": round(float(e0), 4),
+            "end_n": round(float(n1), 4),
+            "end_e": round(float(e1), 4),
+            "closure_m": round(closures.get((el["tag"], round(s0, 6)), 0.0), 5),
+        })
+
+    val_rows = []
+    if corridor.profile is not None:
+        vpis = corridor.profile.vpis
+        for i, (si, zi, lvc) in enumerate(vpis):
+            g_in = None if i == 0 else (zi - vpis[i - 1][1]) / (si - vpis[i - 1][0]) * 100.0
+            g_out = None if i == len(vpis) - 1 else (vpis[i + 1][1] - zi) / (vpis[i + 1][0] - si) * 100.0
+            k_fac = None
+            bvc = evc = ext_type = ext_sta = ext_z = None
+            if lvc > 0 and g_in is not None and g_out is not None:
+                bvc = round(si - lvc / 2.0, 4)
+                evc = round(si + lvc / 2.0, 4)
+                if abs(g_out - g_in) > 1e-12:
+                    k_fac = round(lvc / abs(g_out - g_in), 4)
+                if g_in * g_out < 0:
+                    dx = -g_in * lvc / (g_out - g_in)
+                    s_ex = (si - lvc / 2.0) + dx
+                    ext_type = "HIGH" if g_in > 0 else "LOW"
+                    ext_sta = round(s_ex, 4)
+                    ext_z = round(float(corridor.profile.elevation(s_ex)), 4)
+            val_rows.append({
+                "station": round(float(si), 4),
+                "station_fmt": fmt_sta(si, decimals, sta_group),
+                "elevation": round(float(zi), 4),
+                "grade_in_pct": None if g_in is None else round(g_in, 4),
+                "grade_out_pct": None if g_out is None else round(g_out, 4),
+                "vc_length": round(float(lvc), 4),
+                "k_factor": k_fac,
+                "bvc": bvc,
+                "evc": evc,
+                "extrema_type": ext_type,
+                "extrema_sta": ext_sta,
+                "extrema_elev": ext_z,
+            })
+
+    tpl_rows = []
+    if corridor.templates is not None:
+        for st, L, R in corridor.templates.positions:
+            l_cnt = 0 if L is None else len(L)
+            r_cnt = 0 if R is None else len(R)
+            l_w = 0.0 if L is None else round(sum(abs(seg[1]) for seg in L), 4)
+            r_w = 0.0 if R is None else round(sum(abs(seg[1]) for seg in R), 4)
+            tpl_rows.append({
+                "station": round(float(st), 4),
+                "station_fmt": fmt_sta(st, decimals, sta_group),
+                "left_segments": l_cnt,
+                "right_segments": r_cnt,
+                "left_width": l_w,
+                "right_width": r_w,
+            })
+
+    se_rows = []
+    if getattr(corridor, "superelevation", None):
+        for st, ls, rs, lw, rw in corridor.superelevation.records:
+            se_rows.append({
+                "station": round(float(st), 4),
+                "station_fmt": fmt_sta(st, decimals, sta_group),
+                "left_slope_pct": ls,
+                "right_slope_pct": rs,
+                "left_widening": lw,
+                "right_widening": rw,
+            })
+
+    cor_ext = None
+    if corridor.templates is not None and corridor.templates.applied:
+        e0, e1 = corridor.extent
+        cor_ext = (round(float(e0), 4), round(float(e1), 4))
+
+    return {
+        "name": corridor.name or "CORRIDOR",
+        "horizontal_extent": (round(float(al.start), 4), round(float(al.end), 4)),
+        "vertical_extent": None if corridor.profile is None else (round(float(corridor.profile.start), 4), round(float(corridor.profile.end), 4)),
+        "corridor_extent": cor_ext,
+        "horizontal": hal_rows,
+        "vertical": val_rows,
+        "templates": tpl_rows,
+        "superelevation": se_rows,
+    }
+
+
+def format_definition_text(defn: dict) -> str:
+    """Render a ``corridor_definition`` dict as a clean Markdown/text engineering report."""
+    lines = [
+        f"# Corridor Definition Report: {defn['name']}",
+        "",
+        f"- **Horizontal Alignment:** {defn['horizontal_extent'][0]:.3f} to {defn['horizontal_extent'][1]:.3f} "
+        f"(length {defn['horizontal_extent'][1] - defn['horizontal_extent'][0]:.3f} m)",
+    ]
+    if defn["vertical_extent"]:
+        lines.append(f"- **Vertical Profile:** {defn['vertical_extent'][0]:.3f} to {defn['vertical_extent'][1]:.3f}")
+    if defn["corridor_extent"]:
+        lines.append(f"- **Template Extent:** {defn['corridor_extent'][0]:.3f} to {defn['corridor_extent'][1]:.3f}")
+
+    lines += [
+        "",
+        "## Horizontal Alignment",
+        "| Element | Start | End | Length (m) | Azimuth In | Azimuth Out | Radius (m) | Dir | Spiral A | Closure (m) |",
+        "|---|---|---|---:|---:|---:|---:|---|---:|---:|",
+    ]
+    for r in defn["horizontal"]:
+        rad = "-" if r["radius"] is None else f"{r['radius']:.3f}"
+        d = r["direction"] or "-"
+        ap = "-" if r["a_param"] is None else f"{r['a_param']:.3f}"
+        lines.append(
+            f"| {r['tag']} | {r['start_fmt']} | {r['end_fmt']} | {r['length']:.3f} | "
+            f"{r['start_az_deg']:.4f} | {r['end_az_deg']:.4f} | {rad} | {d} | {ap} | {r['closure_m']:.4f} |"
+        )
+
+    if defn["vertical"]:
+        lines += [
+            "",
+            "## Vertical Alignment (VPIs & Curves)",
+            "| Station | Elev (m) | Grade In (%) | Grade Out (%) | VC Len (m) | K | Extrema |",
+            "|---|---:|---:|---:|---:|---:|---|",
+        ]
+        for r in defn["vertical"]:
+            gi = "-" if r["grade_in_pct"] is None else f"{r['grade_in_pct']:+.3f}"
+            go = "-" if r["grade_out_pct"] is None else f"{r['grade_out_pct']:+.3f}"
+            kf = "-" if r["k_factor"] is None else f"{r['k_factor']:.2f}"
+            ex = "-" if not r["extrema_type"] else f"{r['extrema_type']} @ {r['extrema_sta']:.2f} (EL {r['extrema_elev']:.3f})"
+            lines.append(f"| {r['station_fmt']} | {r['elevation']:.3f} | {gi} | {go} | {r['vc_length']:.2f} | {kf} | {ex} |")
+
+    if defn["templates"]:
+        lines += [
+            "",
+            "## Template Schedule",
+            "| Station | Left Segs | Left Width (m) | Right Segs | Right Width (m) |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for r in defn["templates"]:
+            lines.append(
+                f"| {r['station_fmt']} | {r['left_segments']} | {r['left_width']:.3f} | "
+                f"{r['right_segments']} | {r['right_width']:.3f} |"
+            )
+
+    if defn["superelevation"]:
+        lines += [
+            "",
+            "## Superelevation & Widening",
+            "| Station | Left Slope (%) | Right Slope (%) | Left Widening (m) | Right Widening (m) |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for r in defn["superelevation"]:
+            ls = "-" if r["left_slope_pct"] is None else f"{r['left_slope_pct']:+.2f}"
+            rs = "-" if r["right_slope_pct"] is None else f"{r['right_slope_pct']:+.2f}"
+            lines.append(f"| {r['station_fmt']} | {ls} | {rs} | {r['left_widening']:.3f} | {r['right_widening']:.3f} |")
+
+    return "\n".join(lines) + "\n"
+
+
+def write_definition_report(corridor, path, *, sta_group: int = 1000, decimals: int = 2) -> dict:
+    """Write a Corridor Definition Report to ``.md``, ``.txt``, ``.json``, or ``.xlsx``."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    defn = corridor_definition(corridor, sta_group=sta_group, decimals=decimals)
+    ext = out_path.suffix.lower()
+
+    if ext == ".json":
+        out_path.write_text(json.dumps(defn, indent=2), encoding="utf-8")
+    elif ext == ".xlsx":
+        try:
+            import openpyxl
+        except ImportError as exc:
+            raise ImportError("openpyxl is required to write .xlsx definition reports") from exc
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Summary"
+        ws.append(["Field", "Value"])
+        ws.append(["Corridor", defn["name"]])
+        ws.append(["Horizontal Start", defn["horizontal_extent"][0]])
+        ws.append(["Horizontal End", defn["horizontal_extent"][1]])
+        ws.append(["Horizontal Length (m)", round(defn["horizontal_extent"][1] - defn["horizontal_extent"][0], 4)])
+        if defn["vertical_extent"]:
+            ws.append(["Vertical Start", defn["vertical_extent"][0]])
+            ws.append(["Vertical End", defn["vertical_extent"][1]])
+        if defn["corridor_extent"]:
+            ws.append(["Corridor Start", defn["corridor_extent"][0]])
+            ws.append(["Corridor End", defn["corridor_extent"][1]])
+
+        def _add_sheet(title, rows):
+            if not rows:
+                return
+            sh = wb.create_sheet(title)
+            cols = list(rows[0].keys())
+            sh.append(cols)
+            for r in rows:
+                sh.append([r[c] for c in cols])
+
+        _add_sheet("Horizontal", defn["horizontal"])
+        _add_sheet("Vertical", defn["vertical"])
+        _add_sheet("Templates", defn["templates"])
+        _add_sheet("Superelevation", defn["superelevation"])
+        wb.save(out_path)
+    else:
+        out_path.write_text(format_definition_text(defn), encoding="utf-8")
+    return defn
