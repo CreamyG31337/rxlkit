@@ -8,7 +8,7 @@ import sys
 
 import numpy as np
 
-from . import builder, landxml, surfaces, tin
+from . import builder, junctions, landxml, surfaces, tin
 from .roadxml import Corridor
 
 
@@ -120,6 +120,48 @@ def cmd_channel(a):
         landxml.write_dxf_features(dxf_path, dxf_feats)
         print(f"{dxf_path}: {len(dxf_feats)} 3D polylines")
     _report(a.out, s, len(feats))
+
+
+def cmd_layers(a):
+    c = Corridor.load(a.rxl)
+    layer_defs = []
+    for spec in a.layer:
+        if ":" not in spec:
+            raise ValueError(f"--layer expects NAME:DEPTH_M, got {spec!r}")
+        lname, dtxt = spec.split(":", 1)
+        layer_defs.append((lname.strip(), float(dtxt)))
+    prefix = f"{a.prefix}-" if a.prefix else f"{c.name}-"
+    built = junctions.structure_layer_surfaces(
+        c,
+        layer_defs,
+        step=a.step,
+        foreslope_h_per_v=a.foreslope,
+        eop_index=a.eop_index,
+        prefix=prefix,
+    )
+    os.makedirs(a.out_dir, exist_ok=True)
+    if a.combined:
+        all_surfs = [s for s, _ in built]
+        all_feats = [] if a.no_linework else [f for _, fs in built for f in fs]
+        xml_path = os.path.join(a.out_dir, f"{prefix}LAYERS.xml")
+        landxml.write_surfaces(xml_path, all_surfs, "rxlkit", f"Layers from {c.name}", features=all_feats, project_name=c.name)
+        for s, fs in built:
+            _report(xml_path, s, 0 if a.no_linework else len(fs))
+        if a.dxf:
+            dxf_feats = [f for _, fs in built for f in fs]
+            dxf_path = os.path.join(a.out_dir, f"{prefix}LAYERS.dxf")
+            landxml.write_dxf_features(dxf_path, dxf_feats)
+            print(f"{dxf_path}: {len(dxf_feats)} 3D polylines")
+        return
+    for s, fs in built:
+        feats = [] if a.no_linework else fs
+        xml_path = os.path.join(a.out_dir, f"{s.name}.xml")
+        landxml.write_surfaces(xml_path, [s], "rxlkit", f"Layer from {c.name}", features=feats, project_name=s.name)
+        _report(xml_path, s, len(feats))
+        if a.dxf:
+            dxf_path = os.path.join(a.out_dir, f"{s.name}.dxf")
+            landxml.write_dxf_features(dxf_path, fs)
+            print(f"{dxf_path}: {len(fs)} 3D polylines")
 
 
 def _report(path, s, n_features=0):
@@ -296,6 +338,18 @@ def main(argv=None):
     q = sub.add_parser("build", help="build an RXL corridor from a JSON spec")
     q.add_argument("spec"); q.add_argument("out")
     q.set_defaults(fn=cmd_build)
+
+    q = sub.add_parser("layers", help="build subgrade / road-structure LandXML TINs and breaklines")
+    q.add_argument("rxl"); q.add_argument("out_dir")
+    q.add_argument("--layer", action="append", required=True, help="NAME:DEPTH_M below FG (repeatable, e.g. BASE:0.15)")
+    q.add_argument("--prefix", default="", help="surface/file name prefix (default: corridor name)")
+    q.add_argument("--step", type=float, default=2.0, help="sample spacing between templates (m)")
+    q.add_argument("--foreslope", type=float, default=2.0, help="foreslope H:1V for layer widening (default 2.0)")
+    q.add_argument("--eop-index", type=int, default=0, help="0-based template node index of EOP (default 0)")
+    q.add_argument("--no-linework", action="store_true", help="omit embedded breaklines and PlanFeatures")
+    q.add_argument("--dxf", action="store_true", help="also write companion 3D DXF linework")
+    q.add_argument("--combined", action="store_true", help="write all layer surfaces into one LandXML file")
+    q.set_defaults(fn=cmd_layers)
 
     a = p.parse_args(argv)
     return a.fn(a) or 0
