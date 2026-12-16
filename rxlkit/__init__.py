@@ -17,7 +17,13 @@ from .landxml import (
     write_plan_features,
     write_surfaces,
 )
-from .junctions import clip_tin_outside_alignment, structure_layer_features, trim_rxl
+from .junctions import (
+    clip_tin_outside_alignment,
+    structure_layer_features,
+    structure_layer_surface,
+    structure_layer_surfaces,
+    trim_rxl,
+)
 from .roadxml import Alignment, Corridor, Profile, Templates
 from .stations import excel_sta_format, fmt_sta, parse_sta
 from .surfaces import channel_surface, corridor_features, wall_features, wall_surface

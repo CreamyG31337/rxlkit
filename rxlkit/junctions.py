@@ -313,6 +313,119 @@ def _layer_edge_offset(
     return target_h, target_z
 
 
+def _sample_stations(corridor, step: float) -> list[float]:
+    """Sample stations across corridor.extent at regular `step` plus template stations,
+    merging any pair closer than 5 mm so TIN faces never have duplicate XY vertices."""
+    s0, s1 = corridor.extent
+    raw = list(np.arange(s0, s1 + 1e-9, step))
+    if not raw or abs(raw[-1] - s1) > 1e-4:
+        raw.append(s1)
+    for st in getattr(corridor.templates, "stations", []):
+        if s0 - 1e-6 <= st <= s1 + 1e-6:
+            raw.append(float(st))
+    ordered = sorted({round(float(x), 6) for x in raw})
+    # Drop stations closer than 5 mm to the previous kept station (always keep last)
+    kept: list[float] = []
+    for st in ordered:
+        if not kept or st - kept[-1] >= 0.005:
+            kept.append(st)
+    if ordered and kept[-1] != ordered[-1]:
+        kept[-1] = ordered[-1]
+    return kept
+
+
+def _layer_column(corridor, st: float, depth: float, foreslope_h_per_v: float, eop_index: int):
+    """Return sorted [(signed_offset, z), ...] for a road-structure layer at station `st`,
+    or None if the corridor has no template or fewer nodes than `eop_index + 1`."""
+    try:
+        lt_pts = corridor.side(st, "left")
+        rt_pts = corridor.side(st, "right")
+    except ValueError:
+        return None
+    if len(lt_pts) <= eop_index or len(rt_pts) <= eop_index:
+        return None
+
+    zc = float(corridor.profile.elevation(st))
+    lo, lz = _layer_edge_offset(lt_pts, eop_index, depth, foreslope_h_per_v)
+    ro, rz = _layer_edge_offset(rt_pts, eop_index, depth, foreslope_h_per_v)
+
+    # Preserve any inner lane/crown nodes between CL and EOP (shifted down by depth)
+    inner_lt = [(-abs(o), z - depth) for o, z in lt_pts[:eop_index] if abs(o) < lo - 1e-4]
+    inner_rt = [(+abs(o), z - depth) for o, z in rt_pts[:eop_index] if abs(o) < ro - 1e-4]
+    col = [(-lo, lz)] + list(reversed(inner_lt)) + [(0.0, zc - depth)] + inner_rt + [(+ro, rz)]
+    return col
+
+
+def structure_layer_surface(
+    corridor,
+    name: str,
+    depth: float,
+    *,
+    step: float = 2.0,
+    foreslope_h_per_v: float = 2.0,
+    eop_index: int = 0,
+    desc: str = "",
+) -> Surface:
+    """Build a checked, alignment-based LandXML TIN ``Surface`` for a road-structure layer
+    at ``depth`` metres vertically below finished grade.
+
+    Each station column runs from the left widened edge (``-lo``) through any inner crown/lane
+    nodes and CL (``0.0``) to the right widened edge (``+ro``). Adjacent columns are zipped
+    with counter-clockwise plan triangles using the shorter 3D diagonal.
+    """
+    depth_f = float(depth)
+    stations = _sample_stations(corridor, step)
+    cols: list[tuple[float, list[tuple[float, float]]]] = []
+    for st in stations:
+        col = _layer_column(corridor, st, depth_f, foreslope_h_per_v, eop_index)
+        if col is not None:
+            cols.append((st, col))
+    if len(cols) < 2:
+        raise ValueError(f"need at least 2 valid stations to build layer surface {name!r}")
+
+    pts: list[tuple[float, float, float]] = []
+    col_ids: list[list[int]] = []
+    for st, col in cols:
+        ids_s: list[int] = []
+        for off, z in col:
+            pts.append(corridor.xyz(st, off, z))
+            ids_s.append(len(pts) - 1)
+        col_ids.append(ids_s)
+
+    faces: list[tuple[int, int, int]] = []
+
+    def _tri(a: int, b: int, c: int) -> None:
+        (na, ea, _), (nb, eb, _), (nc, ec, _) = pts[a], pts[b], pts[c]
+        area2 = (eb - ea) * (nc - na) - (nb - na) * (ec - ea)
+        if abs(area2) <= 1e-10:
+            return
+        faces.append((a, b, c) if area2 > 0 else (a, c, b))
+
+    for ca, cb in zip(col_ids, col_ids[1:]):
+        i = j = 0
+        na_len, nb_len = len(ca) - 1, len(cb) - 1
+        while i < na_len or j < nb_len:
+            if i == na_len:
+                _tri(ca[i], cb[j], cb[j + 1])
+                j += 1
+            elif j == nb_len:
+                _tri(ca[i], cb[j], ca[i + 1])
+                i += 1
+            elif math.dist(pts[ca[i + 1]], pts[cb[j]]) <= math.dist(pts[ca[i]], pts[cb[j + 1]]):
+                _tri(ca[i], cb[j], ca[i + 1])
+                i += 1
+            else:
+                _tri(ca[i], cb[j], cb[j + 1])
+                j += 1
+
+    return Surface(
+        name=name,
+        points=np.asarray(pts, dtype=float),
+        faces=np.asarray(faces, dtype=int),
+        desc=desc or f"{name} (-{depth_f:.3f} m below FG)",
+    )
+
+
 def structure_layer_features(
     corridor,
     layers: Iterable[tuple[str, float]],
@@ -328,16 +441,7 @@ def structure_layer_features(
     finished grade (for example ``[("WGB", 0.15), ("SGSB", 0.45), ("SG", 0.80)]``).
     """
     layer_list = [(str(name), float(depth)) for name, depth in layers]
-    s0, s1 = corridor.extent
-    # Sample at corridor template stations + regular step within extent
-    raw_stas = list(np.arange(s0, s1 + 1e-9, step))
-    if not raw_stas or abs(raw_stas[-1] - s1) > 1e-4:
-        raw_stas.append(s1)
-    # Include exact template stations so transitions are crisp
-    for st in getattr(corridor.templates, "stations", []):
-        if s0 - 1e-6 <= st <= s1 + 1e-6:
-            raw_stas.append(float(st))
-    stations = np.unique(np.round(raw_stas, 4))
+    stations = _sample_stations(corridor, step)
 
     buckets: dict[str, dict[str, list[tuple[float, float, float]]]] = {
         name: {"CL": [], "LT": [], "RT": []} for name, _ in layer_list
@@ -370,3 +474,42 @@ def structure_layer_features(
                 fname = f"{prefix}{name}-{tag}"
                 features.append(PlanFeature(name=fname, points=np.asarray(pts, dtype=float)))
     return features
+
+
+def structure_layer_surfaces(
+    corridor,
+    layers: Iterable[tuple[str, float]],
+    *,
+    step: float = 2.0,
+    foreslope_h_per_v: float = 2.0,
+    eop_index: int = 0,
+    prefix: str = "",
+) -> list[tuple[Surface, list[PlanFeature]]]:
+    """Build checked LandXML TIN ``Surface`` + CL/LT/RT ``PlanFeature`` breaklines for every
+    ``(name, depth_m)`` layer in ``layers``.
+
+    Returns ``[(surface, [cl_feat, lt_feat, rt_feat]), ...]``.
+    """
+    layer_list = [(str(name), float(depth)) for name, depth in layers]
+    all_feats = structure_layer_features(
+        corridor,
+        layer_list,
+        step=step,
+        foreslope_h_per_v=foreslope_h_per_v,
+        eop_index=eop_index,
+        prefix=prefix,
+    )
+    out: list[tuple[Surface, list[PlanFeature]]] = []
+    for name, depth in layer_list:
+        sname = f"{prefix}{name}"
+        surf = structure_layer_surface(
+            corridor,
+            sname,
+            depth,
+            step=step,
+            foreslope_h_per_v=foreslope_h_per_v,
+            eop_index=eop_index,
+        )
+        lfeats = [f for f in all_feats if f.name.startswith(f"{sname}-")]
+        out.append((surf, lfeats))
+    return out
