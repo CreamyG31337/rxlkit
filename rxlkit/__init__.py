@@ -1,5 +1,12 @@
 """rxlkit: read and build Trimble RoadXML (.rxl) corridors and turn them into checked LandXML TIN surfaces."""
-from .builder import build_rxl, resolve_reference_lines, sample_reference_line, write_rxl
+from .builder import (
+    build_rxl,
+    load_slope_table,
+    resolve_reference_lines,
+    sample_reference_line,
+    save_slope_table,
+    write_rxl,
+)
 from .daylight import TinSampler, daylight_ray, daylight_section, resolve_daylight
 from .landxml import (
     LandXMLAlignment,
@@ -25,7 +32,7 @@ from .junctions import (
     structure_layer_surfaces,
     trim_rxl,
 )
-from .roadxml import Alignment, Corridor, Profile, Segment, Templates
+from .roadxml import Alignment, Corridor, Profile, Segment, SuperelevationTable, Templates
 from .stations import excel_sta_format, fmt_sta, parse_sta
 from .surfaces import channel_surface, corridor_features, wall_features, wall_surface
 

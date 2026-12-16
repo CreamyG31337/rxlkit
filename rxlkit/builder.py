@@ -1,10 +1,14 @@
-"""Build Trimble RoadXML (.rxl) corridor files from PIs, PVIs, templates, and reference lines."""
+"""Build Trimble RoadXML (.rxl) corridor files from PIs, PVIs, templates, reference lines, and slope tables."""
 import copy
+import csv
 import math
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from xml.sax.saxutils import escape
 
 import numpy as np
+
+from .stations import parse_sta
 
 
 def _pi_elements(pis, start_station=0.0):
@@ -66,6 +70,61 @@ def _pi_elements(pis, start_station=0.0):
             ))
             sta += c_next["length"]
     return elements
+
+
+def load_slope_table(path) -> list[dict]:
+    """Read a shareable CSV superelevation/widening table.
+
+    Expected header columns (case-insensitive): ``station`` (numeric or ``1+500.00``),
+    ``left_slope`` (%), ``right_slope`` (%), and optional ``left_widening`` (m),
+    ``right_widening`` (m). Returns a list of dicts ready for ``spec["superelevation"]``.
+    """
+    rows = []
+    with open(path, "r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for raw in reader:
+            row = {k.strip().lower(): (v.strip() if v is not None else "") for k, v in raw.items() if k}
+            if not row.get("station"):
+                continue
+            st = parse_sta(row["station"])
+            def _opt(key):
+                val = row.get(key, "")
+                return None if val == "" else float(val)
+            rows.append({
+                "station": st,
+                "left_slope": _opt("left_slope"),
+                "right_slope": _opt("right_slope"),
+                "left_widening": _opt("left_widening") or 0.0,
+                "right_widening": _opt("right_widening") or 0.0,
+            })
+    rows.sort(key=lambda r: r["station"])
+    return rows
+
+
+def save_slope_table(path, records) -> None:
+    """Write a shareable CSV superelevation/widening table."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["station", "left_slope", "right_slope", "left_widening", "right_widening"])
+        for r in records:
+            if isinstance(r, dict):
+                vals = (
+                    r["station"],
+                    "" if r.get("left_slope") is None else r["left_slope"],
+                    "" if r.get("right_slope") is None else r["right_slope"],
+                    r.get("left_widening", 0.0) or 0.0,
+                    r.get("right_widening", 0.0) or 0.0,
+                )
+            else:
+                vals = (
+                    r[0],
+                    "" if len(r) < 2 or r[1] is None else r[1],
+                    "" if len(r) < 3 or r[2] is None else r[2],
+                    0.0 if len(r) < 4 or r[3] is None else r[3],
+                    0.0 if len(r) < 5 or r[4] is None else r[4],
+                )
+            w.writerow(vals)
 
 
 def sample_reference_line(alignment, ref_obj):
@@ -426,6 +485,11 @@ def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
         out += ['  <TemplateRecord>', f'    <Name>{escape(tname)}</Name>']
         for seg in segs:
             code = escape(seg.get("code", ""))
+            se_str = "true" if seg.get("apply_superelevation") else "false"
+            w_str = "true" if seg.get("apply_widening") else "false"
+            ro_str = "true" if seg.get("apply_rollover") else "false"
+            ro_val = seg.get("rollover_grade")
+            ro_tag = '      <RolloverGrade />' if ro_val is None else f'      <RolloverGrade>{float(ro_val):.8f}</RolloverGrade>'
             gap_str = "true" if seg.get("gap") else "false"
             if "slope" in seg or "ratio" in seg:
                 h = float(seg["h"])
@@ -439,12 +503,12 @@ def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
                 out += [
                     '    <CrossSlopeAndOffset>',
                     f'      <Code>{code}</Code>',
-                    '      <ApplySuperelevation>false</ApplySuperelevation>',
-                    '      <ApplyWidening>false</ApplyWidening>',
+                    f'      <ApplySuperelevation>{se_str}</ApplySuperelevation>',
+                    f'      <ApplyWidening>{w_str}</ApplyWidening>',
                     f'      <HorizontalDistance>{h:.8f}</HorizontalDistance>',
                     f'      <CrossSlope>{slope_pct:.8f}</CrossSlope>',
-                    '      <ApplyRollover>false</ApplyRollover>',
-                    '      <RolloverGrade />',
+                    f'      <ApplyRollover>{ro_str}</ApplyRollover>',
+                    ro_tag,
                     f'      <CreateGap>{gap_str}</CreateGap>',
                     '    </CrossSlopeAndOffset>',
                 ]
@@ -454,12 +518,12 @@ def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
                 out += [
                     '    <DistanceAndVerticalDistance>',
                     f'      <Code>{code}</Code>',
-                    '      <ApplySuperelevation>false</ApplySuperelevation>',
-                    '      <ApplyWidening>false</ApplyWidening>',
+                    f'      <ApplySuperelevation>{se_str}</ApplySuperelevation>',
+                    f'      <ApplyWidening>{w_str}</ApplyWidening>',
                     f'      <HorizontalDistance>{h:.8f}</HorizontalDistance>',
                     f'      <VerticalDistance>{v:.8f}</VerticalDistance>',
-                    '      <ApplyRollover>false</ApplyRollover>',
-                    '      <RolloverGrade />',
+                    f'      <ApplyRollover>{ro_str}</ApplyRollover>',
+                    ro_tag,
                     f'      <CreateGap>{gap_str}</CreateGap>',
                     '    </DistanceAndVerticalDistance>',
                 ]
@@ -485,6 +549,23 @@ def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
                 '    </ApplyTemplates>',
             ]
         out.append('  </TemplatePositioning>')
+
+    se_rows = spec.get("superelevation") or []
+    if se_rows:
+        out.append('  <SuperelevationAndWidening>')
+        for r in se_rows:
+            st = float(r["station"])
+            out += ['    <SuperelevationWideningRecord>', f'      <Station>{st:.8f}</Station>']
+            if r.get("left_slope") is not None:
+                out.append(f'      <LeftCrossSlope>{float(r["left_slope"]):.8f}</LeftCrossSlope>')
+            if r.get("right_slope") is not None:
+                out.append(f'      <RightCrossSlope>{float(r["right_slope"]):.8f}</RightCrossSlope>')
+            if r.get("left_widening"):
+                out.append(f'      <LeftWidening>{float(r["left_widening"]):.8f}</LeftWidening>')
+            if r.get("right_widening"):
+                out.append(f'      <RightWidening>{float(r["right_widening"]):.8f}</RightWidening>')
+            out.append('    </SuperelevationWideningRecord>')
+        out.append('  </SuperelevationAndWidening>')
 
     out.append('</TrimbleRoad>')
     return '\n'.join(out) + '\n'

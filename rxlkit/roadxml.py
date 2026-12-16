@@ -221,11 +221,25 @@ class Profile:
 
 
 class Segment(tuple):
-    """Template segment 3-tuple ``(code, horizontal, vertical)`` with optional ``gap`` metadata."""
+    """Template segment 3-tuple ``(code, horizontal, vertical)`` with RoadXML flags metadata."""
 
-    def __new__(cls, code: str, h: float, v: float, gap: bool = False):
+    def __new__(
+        cls,
+        code: str,
+        h: float,
+        v: float,
+        gap: bool = False,
+        apply_superelevation: bool = False,
+        apply_widening: bool = False,
+        apply_rollover: bool = False,
+        rollover_grade: float | None = None,
+    ):
         obj = super().__new__(cls, (code, float(h), float(v)))
         obj.gap = bool(gap)
+        obj.apply_superelevation = bool(apply_superelevation)
+        obj.apply_widening = bool(apply_widening)
+        obj.apply_rollover = bool(apply_rollover)
+        obj.rollover_grade = None if rollover_grade is None else float(rollover_grade)
         return obj
 
     @property
@@ -248,14 +262,33 @@ def _parse_bool(el, tag, default=False):
     return t.strip().lower() in ("true", "1", "yes")
 
 
+def _parse_opt_float(el, *tags):
+    for tag in tags:
+        t = el.findtext(tag)
+        if t is not None and t.strip() != "":
+            return float(t)
+    return None
+
+
 def _parse_segment(d, tpl_name):
-    """Parse a RoadXML template instruction element into a ``Segment(code, h, v, gap)``."""
+    """Parse a RoadXML template instruction element into a ``Segment(code, h, v, ...)``."""
     code = d.findtext("Code") or ""
     gap = _parse_bool(d, "CreateGap", False)
+    app_se = _parse_bool(d, "ApplySuperelevation", False)
+    app_w = _parse_bool(d, "ApplyWidening", False)
+    app_ro = _parse_bool(d, "ApplyRollover", False)
+    ro_grade = _parse_opt_float(d, "RolloverGrade")
+    kw = dict(
+        gap=gap,
+        apply_superelevation=app_se,
+        apply_widening=app_w,
+        apply_rollover=app_ro,
+        rollover_grade=ro_grade,
+    )
     tag = d.tag
 
     if tag == "DistanceAndVerticalDistance":
-        return Segment(code, _f(d, "HorizontalDistance"), _f(d, "VerticalDistance"), gap=gap)
+        return Segment(code, _f(d, "HorizontalDistance"), _f(d, "VerticalDistance"), **kw)
 
     if tag in ("CrossSlopeAndOffset", "DistanceAndSlope", "SlopeAndOffset"):
         h_txt = d.findtext("HorizontalDistance")
@@ -273,7 +306,7 @@ def _parse_segment(d, tpl_name):
             raise ValueError(f"{tag} in {tpl_name} missing CrossSlope/Slope/Grade")
         slope_pct = float(s_txt)
         v = h * (slope_pct / 100.0)
-        return Segment(code, h, v, gap=gap)
+        return Segment(code, h, v, **kw)
 
     if tag in ("SlopeAndVerticalDistance", "CrossSlopeAndVerticalDistance"):
         v = _f(d, "VerticalDistance")
@@ -284,18 +317,88 @@ def _parse_segment(d, tpl_name):
         if abs(slope_pct) < 1e-12:
             raise ValueError(f"{tag} in {tpl_name} cannot have zero slope")
         h = abs(v / (slope_pct / 100.0))
-        return Segment(code, h, v, gap=gap)
+        return Segment(code, h, v, **kw)
 
     if tag == "SideSlope":
-        # TBC RoadXML SideSlope catch instruction (dynamic catch evaluated against a target surface).
-        # Parsed as a zero-length marker Segment with cut/fill slope metadata so Corridor.load succeeds.
-        seg = Segment(code, 0.0, 0.0, gap=gap)
-        seg.cut_slope = float(d.findtext("CutSlope")) if d.findtext("CutSlope") else None
-        seg.fill_slope = float(d.findtext("FillSlope")) if d.findtext("FillSlope") else None
-        seg.cut_ditch_width = float(d.findtext("CutDitchWidth")) if d.findtext("CutDitchWidth") else 0.0
+        seg = Segment(code, 0.0, 0.0, **kw)
+        seg.cut_slope = _parse_opt_float(d, "CutSlope")
+        seg.fill_slope = _parse_opt_float(d, "FillSlope")
+        seg.cut_ditch_width = _parse_opt_float(d, "CutDitchWidth") or 0.0
         return seg
 
     raise NotImplementedError(f"template segment {tag} in {tpl_name}")
+
+
+class SuperelevationTable:
+    """Station-indexed superelevation cross-slope (%) and widening (m) table.
+
+    Each record is ``(station, left_slope_pct, right_slope_pct, left_widening_m, right_widening_m)``;
+    any slope/widening entry may be ``None`` if unspecified.
+    """
+
+    def __init__(self, records=None):
+        rows = []
+        for r in (records or []):
+            if isinstance(r, dict):
+                rows.append((
+                    float(r["station"]),
+                    None if r.get("left_slope") is None else float(r["left_slope"]),
+                    None if r.get("right_slope") is None else float(r["right_slope"]),
+                    float(r.get("left_widening", 0.0) or 0.0),
+                    float(r.get("right_widening", 0.0) or 0.0),
+                ))
+            else:
+                st = float(r[0])
+                ls = None if len(r) < 2 or r[1] is None else float(r[1])
+                rs = None if len(r) < 3 or r[2] is None else float(r[2])
+                lw = 0.0 if len(r) < 4 or r[3] is None else float(r[3])
+                rw = 0.0 if len(r) < 5 or r[4] is None else float(r[4])
+                rows.append((st, ls, rs, lw, rw))
+        rows.sort(key=lambda x: x[0])
+        if any(b[0] <= a[0] for a, b in zip(rows, rows[1:])):
+            raise ValueError("superelevation stations must strictly increase")
+        self.records = rows
+
+    @classmethod
+    def from_xml(cls, root):
+        el = root.find("SuperelevationAndWidening")
+        if el is None:
+            return cls([])
+        rows = []
+        for rec in el.findall("SuperelevationWideningRecord"):
+            st = _f(rec, "Station")
+            ls = _parse_opt_float(rec, "LeftCrossSlope", "LeftSlope")
+            rs = _parse_opt_float(rec, "RightCrossSlope", "RightSlope")
+            lw = _parse_opt_float(rec, "LeftWidening") or 0.0
+            rw = _parse_opt_float(rec, "RightWidening") or 0.0
+            rows.append((st, ls, rs, lw, rw))
+        return cls(rows)
+
+    def __bool__(self):
+        return bool(self.records)
+
+    def __len__(self):
+        return len(self.records)
+
+    def at(self, sta: float):
+        """Return interpolated ``(left_slope_pct, right_slope_pct, left_widening, right_widening)``
+        at ``sta``, clamping to end records outside the table's station span."""
+        if not self.records:
+            return None, None, 0.0, 0.0
+        R = self.records
+        if sta <= R[0][0]:
+            return R[0][1], R[0][2], R[0][3], R[0][4]
+        if sta >= R[-1][0]:
+            return R[-1][1], R[-1][2], R[-1][3], R[-1][4]
+        for a, b in zip(R, R[1:]):
+            if a[0] <= sta <= b[0]:
+                t = (sta - a[0]) / (b[0] - a[0])
+                def _lerp(va, vb):
+                    if va is None or vb is None:
+                        return va if vb is None else vb
+                    return va + (vb - va) * t
+                return _lerp(a[1], b[1]), _lerp(a[2], b[2]), _lerp(a[3], b[3]), _lerp(a[4], b[4])
+        return R[-1][1], R[-1][2], R[-1][3], R[-1][4]
 
 
 class Templates:
@@ -361,6 +464,10 @@ class Templates:
                             a[1] + (b[1] - a[1]) * t,
                             a[2] + (b[2] - a[2]) * t,
                             gap=getattr(a, "gap", False) or getattr(b, "gap", False),
+                            apply_superelevation=getattr(a, "apply_superelevation", False) or getattr(b, "apply_superelevation", False),
+                            apply_widening=getattr(a, "apply_widening", False) or getattr(b, "apply_widening", False),
+                            apply_rollover=getattr(a, "apply_rollover", False) or getattr(b, "apply_rollover", False),
+                            rollover_grade=getattr(a, "rollover_grade", None) if getattr(a, "rollover_grade", None) is not None else getattr(b, "rollover_grade", None),
                         )
                         for attr in ("cut_slope", "fill_slope", "cut_ditch_width"):
                             va = getattr(a, attr, None)
@@ -379,7 +486,7 @@ class Templates:
 
 
 class Corridor:
-    """An RXL corridor: alignment + profile + templates."""
+    """An RXL corridor: alignment + profile + templates + optional superelevation/widening."""
 
     def __init__(self, root):
         self.root = root
@@ -388,6 +495,7 @@ class Corridor:
         va = root.find("VerticalAlignment")
         self.profile = None if va is None else Profile(va)
         self.templates = Templates(root)
+        self.superelevation = SuperelevationTable.from_xml(root)
 
     @classmethod
     def load(cls, path):
@@ -395,7 +503,8 @@ class Corridor:
 
     def side(self, sta, side):
         """[(offset, z)] outward from the alignment on side 'L'/'left' or 'R'/'right'
-        (offset signed, + right), excluding CL."""
+        (offset signed, + right), excluding CL. Applies superelevation, widening, and
+        shoulder rollover when ``self.superelevation`` is populated."""
         s_key = side.strip().upper()
         if s_key in ("L", "LEFT"):
             is_left = True
@@ -406,8 +515,38 @@ class Corridor:
         z = self.profile.elevation(sta)
         L, R = self.templates.at(sta)
         sgn, segs = (-1, L) if is_left else (1, R)
+
+        se_slope = None
+        se_wide = 0.0
+        if self.superelevation:
+            ls, rs, lw, rw = self.superelevation.at(sta)
+            se_slope = ls if is_left else rs
+            se_wide = lw if is_left else rw
+
         o, pts = 0.0, []
-        for _, h, v in segs:
+        prev_grade_pct = None
+        for seg in segs:
+            _, h, v = seg
+            if self.superelevation and getattr(seg, "apply_widening", False) and se_wide:
+                h = h + se_wide
+            if self.superelevation and getattr(seg, "apply_superelevation", False) and se_slope is not None:
+                v = h * (se_slope / 100.0)
+            elif (
+                self.superelevation
+                and getattr(seg, "apply_rollover", False)
+                and getattr(seg, "rollover_grade", None) is not None
+                and prev_grade_pct is not None
+                and h > 1e-9
+            ):
+                # Enforce |seg_grade - prev_grade| <= rollover_grade (TBC Rollover Parameter)
+                seg_grade = (v / h) * 100.0
+                max_diff = abs(seg.rollover_grade)
+                if seg_grade < prev_grade_pct - max_diff:
+                    v = h * ((prev_grade_pct - max_diff) / 100.0)
+                elif seg_grade > prev_grade_pct + max_diff:
+                    v = h * ((prev_grade_pct + max_diff) / 100.0)
+            if h > 1e-9:
+                prev_grade_pct = (v / h) * 100.0
             o += h
             z += v
             pts.append((sgn * o, z))
