@@ -257,14 +257,19 @@ def resolve_reference_lines(spec, ref_lines, *, step=None):
     return out_spec
 
 
-def build_rxl(spec, *, ref_lines=None, ref_step=None):
+def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
     """Build a Trimble RoadXML 6.4 string from a corridor spec dict.
 
-    If ``ref_lines`` is given (a dict of ``name -> PlanFeature | [(N, E[, Z]), ...]``),
-    any template segment with ``"ref": "<name>"`` is resolved against those lines first.
+    Optional pre-processors:
+      - ``ref_lines``: dict of ``name -> PlanFeature | [(N, E[, Z]), ...]`` for ``"ref"`` nodes.
+      - ``daylight``: dict of kwargs passed to ``resolve_daylight(spec, **daylight)`` for
+        ``"sideslope": True`` template segments (must include ``target_surface``).
     """
     if ref_lines:
         spec = resolve_reference_lines(spec, ref_lines, step=ref_step)
+    if daylight:
+        from .daylight import resolve_daylight
+        spec = resolve_daylight(spec, **daylight)
     name = spec.get("name", "CORRIDOR")
     interval = float(spec.get("station_interval", 5.0))
     horiz = spec["horizontal"]
@@ -485,7 +490,7 @@ def build_rxl(spec, *, ref_lines=None, ref_step=None):
     return '\n'.join(out) + '\n'
 
 
-def write_rxl(path, spec, *, ref_lines=None, ref_step=None):
+def write_rxl(path, spec, *, ref_lines=None, ref_step=None, daylight=None):
     """Write a Trimble RoadXML (.rxl) file from a corridor spec dict."""
     with open(path, 'w', encoding='utf-8', newline='\r\n') as fh:
-        fh.write(build_rxl(spec, ref_lines=ref_lines, ref_step=ref_step))
+        fh.write(build_rxl(spec, ref_lines=ref_lines, ref_step=ref_step, daylight=daylight))
