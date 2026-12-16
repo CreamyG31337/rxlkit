@@ -33,7 +33,14 @@ from .junctions import (
     structure_layer_surfaces,
     trim_rxl,
 )
-from .reports import key_stations, soe_rows, write_soe_csv
+from .reports import (
+    corridor_definition,
+    format_definition_text,
+    key_stations,
+    soe_rows,
+    write_definition_report,
+    write_soe_csv,
+)
 from .roadxml import Alignment, Corridor, Profile, Segment, SuperelevationTable, Templates
 from .stations import excel_sta_format, fmt_sta, parse_sta
 from .surfaces import channel_surface, corridor_features, wall_features, wall_surface
