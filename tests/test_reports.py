@@ -1,0 +1,110 @@
+"""Synthetic tests for Phase 3.1: key_stations API and unified SOE report."""
+import csv
+from pathlib import Path
+import pytest
+
+from rxlkit import Corridor, cli, key_stations, soe_rows, write_rxl, write_soe_csv
+
+
+def _full_corridor_spec():
+    """Corridor with clothoid spirals, a crest vertical curve (with summit HIGH point),
+    templates, and superelevation."""
+    return {
+        "name": "SOE_ROAD",
+        "station_interval": 10.0,
+        "horizontal": {
+            "start_station": 100.0,
+            "pis": [
+                {"north": 1000.0, "east": 2000.0},
+                {"north": 1100.0, "east": 2000.0, "radius": 50.0, "spiral": 20.0},
+                {"north": 1100.0, "east": 2100.0},
+            ],
+        },
+        "vertical": {
+            "vpis": [
+                {"station": 100.0, "elevation": 100.0},
+                {"station": 180.0, "elevation": 103.2, "length": 40.0},  # +4% in, -4% out -> summit at 180.0
+                {"station": 260.0, "elevation": 100.0},
+            ],
+        },
+        "templates": {
+            "records": {
+                "STD": [
+                    {"h": 3.5, "slope": -2.0, "code": "EOP", "apply_superelevation": True},
+                    {"h": 1.5, "slope": -4.0, "code": "SHLD"},
+                ],
+            },
+            "positions": [
+                {"station": 100.0, "both": "STD"},
+                {"station": 250.0, "both": "STD"},
+            ],
+        },
+        "superelevation": [
+            {"station": 100.0, "left_slope": -2.0, "right_slope": -2.0},
+            {"station": 150.0, "left_slope": 4.0,  "right_slope": -4.0},
+            {"station": 250.0, "left_slope": -2.0, "right_slope": -2.0},
+        ],
+    }
+
+
+def test_key_stations_hal_val_tpl_se_and_even(tmp_path: Path):
+    rxl_path = tmp_path / "full.rxl"
+    write_rxl(rxl_path, _full_corridor_spec())
+    cor = Corridor.load(rxl_path)
+
+    ks = cor.key_stations(step=50.0)
+    all_labels = {lbl for _, lbls in ks for lbl in lbls}
+    for expected in ("POB", "TS", "SC", "CS", "ST", "POE", "BVC", "VPI", "HIGH", "EVC", "TPL", "SE", "EVEN"):
+        assert expected in all_labels, f"missing key station label {expected}"
+
+    # Verify summit HIGH is at station 180.0 (symmetric +4% / -4% crest curve)
+    high_stas = [s for s, lbls in ks if "HIGH" in lbls]
+    assert len(high_stas) == 1
+    assert high_stas[0] == pytest.approx(180.0, abs=1e-3)
+
+    # Verify standalone key_stations matches Corridor.key_stations
+    assert ks == key_stations(cor, step=50.0)
+
+
+def test_soe_rows_and_csv_and_cli(tmp_path: Path, capsys):
+    rxl_path = tmp_path / "full.rxl"
+    write_rxl(rxl_path, _full_corridor_spec())
+    cor = Corridor.load(rxl_path)
+
+    rows = soe_rows(cor, step=50.0, include_key=True, sides=("CL", "L", "R"), codes=("CL", "EOP"))
+    assert len(rows) > 0
+    assert {r["code"] for r in rows} == {"CL", "EOP"}
+
+    # Check Sta 100.0 CL & Right EOP (northbound: +East is right)
+    r_100_cl = [r for r in rows if abs(r["station"] - 100.0) < 1e-3 and r["side"] == "CL"][0]
+    r_100_rt = [r for r in rows if abs(r["station"] - 100.0) < 1e-3 and r["side"] == "R" and r["code"] == "EOP"][0]
+    assert r_100_cl["station_fmt"] == "0+100.00"
+    assert r_100_cl["elevation"] == pytest.approx(100.0, abs=1e-4)
+    assert r_100_cl["grade_pct"] == pytest.approx(4.0, abs=0.05)
+    assert r_100_rt["offset"] == pytest.approx(3.5, abs=1e-4)
+    assert r_100_rt["east"] == pytest.approx(2003.5, abs=1e-3)
+    assert r_100_rt["elevation"] == pytest.approx(99.93, abs=1e-4)
+
+    # CSV round-trip
+    out_csv = tmp_path / "soe.csv"
+    write_soe_csv(out_csv, rows)
+    with open(out_csv, "r", encoding="utf-8", newline="") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert len(csv_rows) == len(rows)
+
+    # CLI -o CSV + --key-only --cl-only
+    cli_csv = tmp_path / "soe_cli.csv"
+    rc = cli.main(["soe", str(rxl_path), "-o", str(cli_csv), "--key-only", "--cl-only"])
+    assert rc == 0
+    assert cli_csv.exists()
+    with open(cli_csv, "r", encoding="utf-8", newline="") as fh:
+        cli_rows = list(csv.DictReader(fh))
+    assert all(r["side"] == "CL" for r in cli_rows)
+    assert any("HIGH" in r["labels"] for r in cli_rows)
+
+    # CLI stdout print
+    rc2 = cli.main(["soe", str(rxl_path), "--key-only", "--codes", "CL"])
+    assert rc2 == 0
+    captured = capsys.readouterr().out
+    assert "0+100.00" in captured
+    assert "HIGH" in captured

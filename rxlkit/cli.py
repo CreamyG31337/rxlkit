@@ -8,7 +8,7 @@ import sys
 
 import numpy as np
 
-from . import builder, junctions, landxml, surfaces, tin
+from . import builder, junctions, landxml, reports, surfaces, tin
 from .roadxml import Corridor
 
 
@@ -162,6 +162,24 @@ def cmd_layers(a):
             dxf_path = os.path.join(a.out_dir, f"{s.name}.dxf")
             landxml.write_dxf_features(dxf_path, fs)
             print(f"{dxf_path}: {len(fs)} 3D polylines")
+
+
+def cmd_soe(a):
+    c = Corridor.load(a.rxl)
+    sides = ("CL",) if a.cl_only else ("CL", "L", "R")
+    codes = None if not a.codes else [x.strip() for x in a.codes.split(",") if x.strip()]
+    step = None if a.key_only else a.step
+    rows = reports.soe_rows(c, step=step, include_key=True, sides=sides, codes=codes, sta_group=a.sta_group)
+    if a.out:
+        reports.write_soe_csv(a.out, rows)
+        print(f"{a.out}: {len(rows)} SOE rows")
+    else:
+        print(f"{'Station':>10}  {'Labels':<14}  {'Side':<4}  {'Code':<12}  {'Offset':>8}  {'North':>12}  {'East':>12}  {'Elev':>9}")
+        for r in rows:
+            print(
+                f"{r['station_fmt']:>10}  {r['labels']:<14}  {r['side']:<4}  {r['code']:<12}  "
+                f"{r['offset']:+8.3f}  {r['north']:12.3f}  {r['east']:12.3f}  {r['elevation']:9.3f}"
+            )
 
 
 def _report(path, s, n_features=0):
@@ -350,6 +368,16 @@ def main(argv=None):
     q.add_argument("--dxf", action="store_true", help="also write companion 3D DXF linework")
     q.add_argument("--combined", action="store_true", help="write all layer surfaces into one LandXML file")
     q.set_defaults(fn=cmd_layers)
+
+    q = sub.add_parser("soe", help="Station/Offset/Elevation report at key and even stations")
+    q.add_argument("rxl")
+    q.add_argument("-o", "--out", help="output CSV path (default: print table to stdout)")
+    q.add_argument("--step", type=float, default=10.0, help="even-station spacing in m (default 10.0)")
+    q.add_argument("--key-only", action="store_true", help="report key HAL/VAL/template/SE stations only")
+    q.add_argument("--cl-only", action="store_true", help="report centerline only")
+    q.add_argument("--codes", help="comma-separated node code filter (e.g. CL,EOP)")
+    q.add_argument("--sta-group", type=int, default=1000, help="station grouping (1000 for 1+000, 100 for 10+00)")
+    q.set_defaults(fn=cmd_soe)
 
     a = p.parse_args(argv)
     return a.fn(a) or 0
