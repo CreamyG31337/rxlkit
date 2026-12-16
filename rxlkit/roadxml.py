@@ -572,6 +572,11 @@ class Corridor:
         a = self.templates.applied
         return a[0][0], a[-1][0]
 
+    def key_stations(self, **kwargs):
+        """Return sorted ``[(station, [labels...]), ...]`` of HAL, VAL, template, SE, and even stations."""
+        from .reports import key_stations as _key_stations
+        return _key_stations(self, **kwargs)
+
     def steps(self, max_gap=0.05):
         """Pairs of consecutive applied template stations closer than max_gap (modelled steps/corners)."""
         tpl = sorted(p[0] for p in self.templates.applied)
