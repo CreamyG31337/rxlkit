@@ -286,6 +286,15 @@ def _parse_segment(d, tpl_name):
         h = abs(v / (slope_pct / 100.0))
         return Segment(code, h, v, gap=gap)
 
+    if tag == "SideSlope":
+        # TBC RoadXML SideSlope catch instruction (dynamic catch evaluated against a target surface).
+        # Parsed as a zero-length marker Segment with cut/fill slope metadata so Corridor.load succeeds.
+        seg = Segment(code, 0.0, 0.0, gap=gap)
+        seg.cut_slope = float(d.findtext("CutSlope")) if d.findtext("CutSlope") else None
+        seg.fill_slope = float(d.findtext("FillSlope")) if d.findtext("FillSlope") else None
+        seg.cut_ditch_width = float(d.findtext("CutDitchWidth")) if d.findtext("CutDitchWidth") else 0.0
+        return seg
+
     raise NotImplementedError(f"template segment {tag} in {tpl_name}")
 
 
@@ -345,15 +354,21 @@ class Templates:
                         return []
                     if len(a_segs) != len(b_segs):
                         raise ValueError(f"segment count changes between templates at {s0} and {s1}")
-                    return [
-                        Segment(
+                    out = []
+                    for a, b in zip(a_segs, b_segs):
+                        s = Segment(
                             a[0],
                             a[1] + (b[1] - a[1]) * t,
                             a[2] + (b[2] - a[2]) * t,
                             gap=getattr(a, "gap", False) or getattr(b, "gap", False),
                         )
-                        for a, b in zip(a_segs, b_segs)
-                    ]
+                        for attr in ("cut_slope", "fill_slope", "cut_ditch_width"):
+                            va = getattr(a, attr, None)
+                            vb = getattr(b, attr, None)
+                            if va is not None or vb is not None:
+                                setattr(s, attr, va if vb is None else (vb if va is None else va + (vb - va) * t))
+                        out.append(s)
+                    return out
 
                 left_m = _mix_side(l0, l1)
                 right_m = _mix_side(r0, r1)
