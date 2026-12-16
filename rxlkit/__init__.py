@@ -1,6 +1,7 @@
 """rxlkit: read and build Trimble RoadXML (.rxl) corridors and turn them into checked LandXML TIN surfaces."""
 from .builder import (
     build_rxl,
+    expand_templates,
     load_slope_table,
     resolve_reference_lines,
     sample_reference_line,
