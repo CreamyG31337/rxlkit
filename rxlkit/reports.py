@@ -454,3 +454,159 @@ def write_definition_report(corridor, path, *, sta_group: int = 1000, decimals: 
     else:
         out_path.write_text(format_definition_text(defn), encoding="utf-8")
     return defn
+
+
+def _closest_segment_2d(p_o: float, p_z: float, poly: list[tuple[float, float]]):
+    """Closest point on 2D cross-section polyline ``[(abs_off, z), ...]`` to ``(p_o, p_z)``.
+
+    Returns ``(signed_perp_delta, vert_delta)`` where ``signed_perp_delta > 0`` means the
+    surveyed point lies above/inside the design surface (underbreak on a cut slope) and
+    ``signed_perp_delta < 0`` means below/outside (overbreak).
+    """
+    best_dist = float("inf")
+    best_perp = 0.0
+    best_vert = float("nan")
+
+    for (o0, z0), (o1, z1) in zip(poly, poly[1:]):
+        do, dz = o1 - o0, z1 - z0
+        seg_len2 = do * do + dz * dz
+        if seg_len2 < 1e-12:
+            continue
+        t = max(0.0, min(1.0, ((p_o - o0) * do + (p_z - z0) * dz) / seg_len2))
+        co = o0 + t * do
+        cz = z0 + t * dz
+        dist = math.hypot(p_o - co, p_z - cz)
+        if dist < best_dist:
+            best_dist = dist
+            # Outward-upward normal to segment (do >= 0): n = (-dz, +do) / len
+            seg_len = math.sqrt(seg_len2)
+            nx, nz = -dz / seg_len, do / seg_len
+            if nz < 0:
+                nx, nz = -nx, -nz
+            best_perp = (p_o - co) * nx + (p_z - cz) * nz
+            if abs(do) > 1e-9 and min(o0, o1) - 1e-6 <= p_o <= max(o0, o1) + 1e-6:
+                z_at_o = z0 + dz * (p_o - o0) / do
+                best_vert = p_z - z_at_o
+            else:
+                best_vert = p_z - cz
+    return best_perp, best_vert
+
+
+def batter_conformance(
+    corridor,
+    points,
+    *,
+    side: str = "L",
+    base_tol: float = 0.05,
+    height_rate: float = 0.02,
+    max_tol: float | None = None,
+    ref_mode: str = "toe",
+    start_station: float | None = None,
+    end_station: float | None = None,
+    sta_group: int = 1000,
+    decimals: int = 2,
+) -> dict:
+    """Evaluate surveyed slope/batter points against ``corridor`` using height-dependent tolerances.
+
+    - ``points``: sequence of ``(point_id, north, east, z)`` or ``(north, east, z)``.
+    - ``side``: ``'L'/'left'`` or ``'R'/'right'``.
+    - Tolerance at vertical height ``h`` from reference line (``ref_mode`` = ``'toe'``, ``'top'``, or ``'cl'``):
+      ``tol(h) = min(base_tol + height_rate * abs(h), max_tol)``.
+    - ``perp_delta > 0`` = above/inside design (underbreak / cut); ``< 0`` = below/outside (overbreak / fill).
+
+    Returns ``{"rows": [...], "summary": {...}}``.
+    """
+    s_key = side.strip().upper()
+    side_tag = "L" if s_key in ("L", "LEFT") else ("R" if s_key in ("R", "RIGHT") else None)
+    if side_tag is None:
+        raise ValueError(f"side must be 'L'/'left' or 'R'/'right', got {side!r}")
+    if ref_mode not in ("toe", "top", "cl"):
+        raise ValueError(f"ref_mode must be 'toe', 'top', or 'cl', got {ref_mode!r}")
+
+    e0, e1 = corridor.extent
+    s_lo = e0 if start_station is None else max(e0, float(start_station))
+    s_hi = e1 if end_station is None else min(e1, float(end_station))
+
+    rows = []
+    perps = []
+    passed = 0
+    failed = 0
+
+    for idx, pt in enumerate(points, 1):
+        if len(pt) >= 4:
+            pid, n, e, z = str(pt[0]), float(pt[1]), float(pt[2]), float(pt[3])
+        elif len(pt) == 3:
+            pid, n, e, z = f"P{idx}", float(pt[0]), float(pt[1]), float(pt[2])
+        else:
+            raise ValueError(f"point {idx} must have 3 (N,E,Z) or 4 (ID,N,E,Z) fields")
+
+        sta, off = corridor.alignment.station_offset(n, e)
+        if sta < s_lo - 1e-4 or sta > s_hi + 1e-4:
+            continue
+        zc = float(corridor.profile.elevation(sta))
+        side_pts = corridor.side(sta, side_tag)
+        if not side_pts:
+            continue
+
+        poly = [(0.0, zc)] + [(abs(o), pz) for o, pz in side_pts]
+        zs_poly = [pz for _, pz in poly]
+        if ref_mode == "toe":
+            z_ref = min(zs_poly)
+        elif ref_mode == "top":
+            z_ref = max(zs_poly)
+        else:
+            z_ref = zc
+
+        height_m = abs(z - z_ref)
+        tol = float(base_tol) + float(height_rate) * height_m
+        if max_tol is not None:
+            tol = min(tol, float(max_tol))
+
+        perp, vert = _closest_segment_2d(abs(off), z, poly)
+        ok = abs(perp) <= tol + 1e-9
+        if ok:
+            passed += 1
+        else:
+            failed += 1
+        perps.append(perp)
+        rows.append({
+            "point_id": pid,
+            "station": round(float(sta), 4),
+            "station_fmt": fmt_sta(sta, decimals, sta_group),
+            "offset": round(float(off), 4),
+            "elevation": round(z, 4),
+            "height_m": round(height_m, 4),
+            "perp_delta": round(perp, 4),
+            "vert_delta": round(vert, 4),
+            "tolerance": round(tol, 4),
+            "status": "PASS" if ok else "FAIL",
+        })
+
+    total = passed + failed
+    summary = {
+        "corridor": corridor.name,
+        "side": side_tag,
+        "ref_mode": ref_mode,
+        "base_tol": float(base_tol),
+        "height_rate": float(height_rate),
+        "max_tol": None if max_tol is None else float(max_tol),
+        "total": total,
+        "passed": passed,
+        "failed": failed,
+        "pass_pct": round(100.0 * passed / total, 2) if total else 0.0,
+        "max_abs_perp": round(max(abs(x) for x in perps), 4) if perps else 0.0,
+        "mean_perp": round(sum(perps) / total, 4) if total else 0.0,
+        "rms_perp": round(math.sqrt(sum(x * x for x in perps) / total), 4) if total else 0.0,
+    }
+    return {"rows": rows, "summary": summary}
+
+
+def write_batter_csv(path, result: dict) -> None:
+    """Write ``batter_conformance`` rows to CSV."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fields = ["point_id", "station", "station_fmt", "offset", "elevation", "height_m", "perp_delta", "vert_delta", "tolerance", "status"]
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields)
+        w.writeheader()
+        for r in result["rows"]:
+            w.writerow(r)
