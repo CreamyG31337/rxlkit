@@ -220,61 +220,146 @@ class Profile:
         return out
 
 
+class Segment(tuple):
+    """Template segment 3-tuple ``(code, horizontal, vertical)`` with optional ``gap`` metadata."""
+
+    def __new__(cls, code: str, h: float, v: float, gap: bool = False):
+        obj = super().__new__(cls, (code, float(h), float(v)))
+        obj.gap = bool(gap)
+        return obj
+
+    @property
+    def code(self) -> str:
+        return self[0]
+
+    @property
+    def h(self) -> float:
+        return self[1]
+
+    @property
+    def v(self) -> float:
+        return self[2]
+
+
+def _parse_bool(el, tag, default=False):
+    t = el.findtext(tag)
+    if t is None:
+        return default
+    return t.strip().lower() in ("true", "1", "yes")
+
+
+def _parse_segment(d, tpl_name):
+    """Parse a RoadXML template instruction element into a ``Segment(code, h, v, gap)``."""
+    code = d.findtext("Code") or ""
+    gap = _parse_bool(d, "CreateGap", False)
+    tag = d.tag
+
+    if tag == "DistanceAndVerticalDistance":
+        return Segment(code, _f(d, "HorizontalDistance"), _f(d, "VerticalDistance"), gap=gap)
+
+    if tag in ("CrossSlopeAndOffset", "DistanceAndSlope", "SlopeAndOffset"):
+        h_txt = d.findtext("HorizontalDistance")
+        if h_txt is None:
+            h_txt = d.findtext("Offset")
+        if h_txt is None:
+            raise ValueError(f"{tag} in {tpl_name} missing HorizontalDistance/Offset")
+        h = float(h_txt)
+        s_txt = d.findtext("CrossSlope")
+        if s_txt is None:
+            s_txt = d.findtext("Slope")
+        if s_txt is None:
+            s_txt = d.findtext("Grade")
+        if s_txt is None:
+            raise ValueError(f"{tag} in {tpl_name} missing CrossSlope/Slope/Grade")
+        slope_pct = float(s_txt)
+        v = h * (slope_pct / 100.0)
+        return Segment(code, h, v, gap=gap)
+
+    if tag in ("SlopeAndVerticalDistance", "CrossSlopeAndVerticalDistance"):
+        v = _f(d, "VerticalDistance")
+        s_txt = d.findtext("CrossSlope") or d.findtext("Slope") or d.findtext("Grade")
+        if s_txt is None:
+            raise ValueError(f"{tag} in {tpl_name} missing CrossSlope/Slope/Grade")
+        slope_pct = float(s_txt)
+        if abs(slope_pct) < 1e-12:
+            raise ValueError(f"{tag} in {tpl_name} cannot have zero slope")
+        h = abs(v / (slope_pct / 100.0))
+        return Segment(code, h, v, gap=gap)
+
+    raise NotImplementedError(f"template segment {tag} in {tpl_name}")
+
+
 class Templates:
-    """Template records and their positioning. A side's segments are [(code, horizontal, vertical)], outward."""
+    """Template records and their positioning. A side's segments are [Segment(code, h, v, gap)], outward."""
 
     def __init__(self, root):
         self.records = {}
         for t in root.findall("TemplateRecord"):
-            segs = []
-            for d in t:
-                if d.tag == "Name":
-                    continue
-                if d.tag != "DistanceAndVerticalDistance":
-                    raise NotImplementedError(f"template segment {d.tag} in {t.findtext('Name')}")
-                segs.append((d.findtext("Code") or "", _f(d, "HorizontalDistance"), _f(d, "VerticalDistance")))
-            self.records[t.findtext("Name")] = segs
+            tname = t.findtext("Name")
+            segs = [_parse_segment(d, tname) for d in t if d.tag != "Name"]
+            self.records[tname] = segs
         self.positions = []  # (station, left segs or None, right segs or None)
         tp = root.find("TemplatePositioning")
         for a in ([] if tp is None else tp.findall("ApplyTemplates")):
             sides = []
             for tag in ("LeftSide", "RightSide"):
                 s = a.find(tag)
-                typ = s.findtext("Type")
+                typ = "None" if s is None else s.findtext("Type")
                 if typ == "None":
                     sides.append(None)
                 elif typ == "UserDefined":
                     sides.append(self.records[s.findtext("Name")])
                 else:
                     raise NotImplementedError(f"ApplyTemplates type {typ}")
-            if (sides[0] is None) != (sides[1] is None):
-                raise NotImplementedError("template on one side only")
             self.positions.append((_f(a, "Station"), sides[0], sides[1]))
         if any(b[0] <= a[0] for a, b in zip(self.positions, self.positions[1:])):
             raise ValueError("template stations must increase")
 
     @property
     def applied(self):
-        """Positions where templates are applied (both sides)."""
-        return [p for p in self.positions if p[1] is not None]
+        """Positions where at least one side has a template applied."""
+        return [p for p in self.positions if p[1] is not None or p[2] is not None]
+
+    @property
+    def stations(self):
+        """Stations where at least one side has a template applied."""
+        return [p[0] for p in self.applied]
 
     def at(self, sta):
-        """(left, right) segment lists at sta, interpolated linearly between the bracketing template stations.
-        Between a None position and a template there is no corridor (ValueError)."""
+        """(left, right) segment lists at sta, interpolated linearly between bracketing template stations.
+        A side with ``None`` at either end of a span returns ``[]`` if the opposite side is active.
+        Between positions where both sides are ``None`` there is no corridor (ValueError)."""
         P = self.positions
         for (s0, l0, r0), (s1, l1, r1) in zip(P, P[1:]):
             if s0 <= sta <= s1:
-                if sta == s0 and l0 is not None:
-                    return l0, r0
-                if sta == s1 and l1 is not None:
-                    return l1, r1
-                if l0 is None or l1 is None:
+                if sta == s0 and (l0 is not None or r0 is not None):
+                    return ([] if l0 is None else l0), ([] if r0 is None else r0)
+                if sta == s1 and (l1 is not None or r1 is not None):
+                    return ([] if l1 is None else l1), ([] if r1 is None else r1)
+                if (l0 is None and r0 is None) or (l1 is None and r1 is None):
                     break
-                if len(l0) != len(l1) or len(r0) != len(r1):
-                    raise ValueError(f"segment count changes between templates at {s0} and {s1}")
                 t = (sta - s0) / (s1 - s0)
-                mix = lambda A, B: [(a[0], a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t) for a, b in zip(A, B)]
-                return mix(l0, l1), mix(r0, r1)
+
+                def _mix_side(a_segs, b_segs):
+                    if a_segs is None or b_segs is None:
+                        return []
+                    if len(a_segs) != len(b_segs):
+                        raise ValueError(f"segment count changes between templates at {s0} and {s1}")
+                    return [
+                        Segment(
+                            a[0],
+                            a[1] + (b[1] - a[1]) * t,
+                            a[2] + (b[2] - a[2]) * t,
+                            gap=getattr(a, "gap", False) or getattr(b, "gap", False),
+                        )
+                        for a, b in zip(a_segs, b_segs)
+                    ]
+
+                left_m = _mix_side(l0, l1)
+                right_m = _mix_side(r0, r1)
+                if not left_m and not right_m:
+                    break
+                return left_m, right_m
         raise ValueError(f"no corridor at station {sta}")
 
 
@@ -294,10 +379,18 @@ class Corridor:
         return cls(ET.parse(path).getroot())
 
     def side(self, sta, side):
-        """[(offset, z)] outward from the alignment on side 'L' or 'R' (offset signed, + right), excluding CL."""
+        """[(offset, z)] outward from the alignment on side 'L'/'left' or 'R'/'right'
+        (offset signed, + right), excluding CL."""
+        s_key = side.strip().upper()
+        if s_key in ("L", "LEFT"):
+            is_left = True
+        elif s_key in ("R", "RIGHT"):
+            is_left = False
+        else:
+            raise ValueError(f"side must be 'L'/'left' or 'R'/'right', got {side!r}")
         z = self.profile.elevation(sta)
         L, R = self.templates.at(sta)
-        sgn, segs = (-1, L) if side == "L" else (1, R)
+        sgn, segs = (-1, L) if is_left else (1, R)
         o, pts = 0.0, []
         for _, h, v in segs:
             o += h
@@ -307,7 +400,13 @@ class Corridor:
 
     def column(self, sta):
         """[(offset, z)] across the corridor, left to right."""
-        return self.side(sta, "L")[::-1] + self.side(sta, "R")
+        lt = self.side(sta, "L")
+        rt = self.side(sta, "R")
+        if not lt and rt:
+            return [(0.0, self.profile.elevation(sta))] + rt
+        if lt and not rt:
+            return lt[::-1] + [(0.0, self.profile.elevation(sta))]
+        return lt[::-1] + rt
 
     def xyz(self, sta, off, z):
         n, e = self.alignment.point(sta, off)
