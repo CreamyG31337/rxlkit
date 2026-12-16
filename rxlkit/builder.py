@@ -11,8 +11,27 @@ import numpy as np
 from .stations import parse_sta
 
 
+def _spiral_local(L, R, steps=200):
+    """Local clothoid spiral coordinates (X along tangent, Y toward curve centre, theta)
+    for spiral length ``L`` transitioning from infinite radius to radius ``R``."""
+    if L <= 0.0:
+        return 0.0, 0.0, 0.0
+    theta = L / (2.0 * R)
+    # Composite midpoint integration of cos(s^2 / (2*R*L)) and sin(...) -> < 1e-9 m error
+    ds = L / steps
+    s_mid = (np.arange(steps, dtype=float) + 0.5) * ds
+    phi = (s_mid * s_mid) / (2.0 * R * L)
+    x = float(np.sum(np.cos(phi)) * ds)
+    y = float(np.sum(np.sin(phi)) * ds)
+    return x, y, theta
+
+
 def _pi_elements(pis, start_station=0.0):
-    """Convert [(north, east, radius_or_None), ...] into Straight and Arc element dicts."""
+    """Convert PI dicts into Straight, EntrySpiral, Arc, and ExitSpiral element dicts.
+
+    Each interior PI with ``radius > 0`` may optionally specify ``spiral`` (symmetric entry & exit
+    spiral length) or ``spiral_in`` / ``spiral_out`` (asymmetric clothoid spiral lengths).
+    """
     if len(pis) < 2:
         raise ValueError("horizontal alignment requires at least 2 PIs")
     pts = [(float(p["north"]), float(p["east"]), p.get("radius")) for p in pis]
@@ -30,32 +49,80 @@ def _pi_elements(pis, start_station=0.0):
         r = pts[i][2]
         if r is None or r <= 0:
             continue
+        r = float(r)
+        pi_dict = pis[i]
+        l_sym = float(pi_dict.get("spiral") or 0.0)
+        l_in = float(pi_dict.get("spiral_in", l_sym) or 0.0)
+        l_out = float(pi_dict.get("spiral_out", l_sym) or 0.0)
+        if l_in < 0 or l_out < 0:
+            raise ValueError(f"spiral length cannot be negative at PI {i + 1}")
+
         _, az_in = legs[i - 1]
         _, az_out = legs[i]
         delta = (az_out - az_in + math.pi) % (2.0 * math.pi) - math.pi
         theta = abs(delta)
         if theta < 1e-9:
             continue
-        t_len = r * math.tan(theta / 2.0)
-        arc_len = r * theta
-        ni, ei, _ = pts[i]
-        pc = (ni - t_len * math.cos(az_in), ei - t_len * math.sin(az_in))
-        pt = (ni + t_len * math.cos(az_out), ei + t_len * math.sin(az_out))
+        sgn = 1.0 if delta > 0 else -1.0
         direction = "Right" if delta > 0 else "Left"
-        curves[i] = dict(r=float(r), t=t_len, length=arc_len, pc=pc, pt=pt, az_in=az_in, direction=direction)
+        ni, ei, _ = pts[i]
+
+        x1, y1, th1 = _spiral_local(l_in, r)
+        x2, y2, th2 = _spiral_local(l_out, r)
+        arc_theta = theta - th1 - th2
+        if arc_theta < -1e-9:
+            raise ValueError(
+                f"spiral angles ({math.degrees(th1 + th2):.2f} deg) exceed PI deflection "
+                f"({math.degrees(theta):.2f} deg) at PI {i + 1}"
+            )
+        arc_theta = max(0.0, arc_theta)
+        arc_len = r * arc_theta
+
+        p1 = y1 - r * (1.0 - math.cos(th1))
+        k1 = x1 - r * math.sin(th1)
+        p2 = y2 - r * (1.0 - math.cos(th2))
+        k2 = x2 - r * math.sin(th2)
+
+        sin_th = math.sin(theta)
+        cos_th = math.cos(theta)
+        t_in = k1 + ((r + p2) - (r + p1) * cos_th) / sin_th
+        t_out = k2 + ((r + p1) - (r + p2) * cos_th) / sin_th
+
+        ts = (ni - t_in * math.cos(az_in), ei - t_in * math.sin(az_in))
+        st = (ni + t_out * math.cos(az_out), ei + t_out * math.sin(az_out))
+
+        # SC = TS advanced by (x1 along az_in, sgn*y1 perpendicular right of az_in)
+        sc = (
+            ts[0] + x1 * math.cos(az_in) - sgn * y1 * math.sin(az_in),
+            ts[1] + x1 * math.sin(az_in) + sgn * y1 * math.cos(az_in),
+        )
+        # CS = ST backed up by (x2 along -az_out, sgn*y2 perpendicular right of az_out)
+        cs = (
+            st[0] - x2 * math.cos(az_out) - sgn * y2 * math.sin(az_out),
+            st[1] - x2 * math.sin(az_out) + sgn * y2 * math.cos(az_out),
+        )
+        az_sc = (az_in + sgn * th1) % (2.0 * math.pi)
+        az_cs = (az_out - sgn * th2) % (2.0 * math.pi)
+
+        curves[i] = dict(
+            r=r, t_in=t_in, t_out=t_out, l_in=l_in, l_out=l_out, arc_len=arc_len,
+            ts=ts, sc=sc, cs=cs, st=st,
+            az_in=az_in, az_sc=az_sc, az_cs=az_cs, az_out=az_out,
+            direction=direction,
+        )
 
     elements = []
     sta = float(start_station)
     for i, (d, az) in enumerate(legs):
         c_prev = curves[i]
         c_next = curves[i + 1]
-        t_prev = c_prev["t"] if c_prev else 0.0
-        t_next = c_next["t"] if c_next else 0.0
+        t_prev = c_prev["t_out"] if c_prev else 0.0
+        t_next = c_next["t_in"] if c_next else 0.0
         straight_len = d - t_prev - t_next
         if straight_len < -1e-6:
             raise ValueError(f"curve tangents overlap on leg {i + 1} (need {t_prev + t_next:.3f} m, leg is {d:.3f} m)")
-        p_start = c_prev["pt"] if c_prev else (pts[i][0], pts[i][1])
-        p_end = c_next["pc"] if c_next else (pts[i + 1][0], pts[i + 1][1])
+        p_start = c_prev["st"] if c_prev else (pts[i][0], pts[i][1])
+        p_end = c_next["ts"] if c_next else (pts[i + 1][0], pts[i + 1][1])
         if straight_len > 1e-6:
             elements.append(dict(
                 tag="Straight", start_station=sta, start_az=math.degrees(az),
@@ -63,12 +130,29 @@ def _pi_elements(pis, start_station=0.0):
             ))
             sta += straight_len
         if c_next:
-            elements.append(dict(
-                tag="Arc", start_station=sta, start_az=math.degrees(c_next["az_in"]),
-                start=c_next["pc"], end=c_next["pt"], length=c_next["length"],
-                direction=c_next["direction"], radius=c_next["r"],
-            ))
-            sta += c_next["length"]
+            if c_next["l_in"] > 1e-6:
+                elements.append(dict(
+                    tag="EntrySpiral", start_station=sta, start_az=math.degrees(c_next["az_in"]),
+                    end_az=math.degrees(c_next["az_sc"]),
+                    start=c_next["ts"], end=c_next["sc"], length=c_next["l_in"],
+                    direction=c_next["direction"], start_radius=None, end_radius=c_next["r"],
+                ))
+                sta += c_next["l_in"]
+            if c_next["arc_len"] > 1e-6:
+                elements.append(dict(
+                    tag="Arc", start_station=sta, start_az=math.degrees(c_next["az_sc"]),
+                    start=c_next["sc"], end=c_next["cs"], length=c_next["arc_len"],
+                    direction=c_next["direction"], radius=c_next["r"],
+                ))
+                sta += c_next["arc_len"]
+            if c_next["l_out"] > 1e-6:
+                elements.append(dict(
+                    tag="ExitSpiral", start_station=sta, start_az=math.degrees(c_next["az_cs"]),
+                    end_az=math.degrees(c_next["az_out"]),
+                    start=c_next["cs"], end=c_next["st"], length=c_next["l_out"],
+                    direction=c_next["direction"], start_radius=c_next["r"], end_radius=None,
+                ))
+                sta += c_next["l_out"]
     return elements
 
 
@@ -316,14 +400,69 @@ def resolve_reference_lines(spec, ref_lines, *, step=None):
     return out_spec
 
 
+def expand_templates(spec):
+    """Expand reusable ``subtemplates`` (``{"include": "NAME"}``) and ``mirror`` / ``both``
+    shortcuts in ``spec["templates"]``. Returns a deep-copied spec ready for ``build_rxl``.
+    """
+    out = copy.deepcopy(spec)
+    tpl = out.get("templates")
+    if not tpl:
+        return out
+
+    subs = tpl.get("subtemplates") or {}
+    records = tpl.get("records") or {}
+
+    def _expand_segs(segs, stack=()):
+        res = []
+        for seg in segs:
+            if "include" in seg:
+                sname = seg["include"]
+                if sname in stack:
+                    raise ValueError(f"cyclic subtemplate include: {' -> '.join(stack + (sname,))}")
+                if sname in subs:
+                    src_segs = subs[sname]
+                elif sname in records:
+                    src_segs = records[sname]
+                else:
+                    raise KeyError(f"unknown subtemplate {sname!r}")
+                res.extend(_expand_segs(src_segs, stack + (sname,)))
+            else:
+                res.append(copy.deepcopy(seg))
+        return res
+
+    expanded_records = {tname: _expand_segs(segs, (tname,)) for tname, segs in records.items()}
+    tpl["records"] = expanded_records
+    tpl.pop("subtemplates", None)
+
+    expanded_positions = []
+    for pos in tpl.get("positions") or []:
+        p = copy.deepcopy(pos)
+        if "both" in p:
+            both_name = p.pop("both")
+            p["left"] = both_name
+            p["right"] = both_name
+        if p.pop("mirror", False):
+            lt, rt = p.get("left"), p.get("right")
+            if lt is not None and rt is None:
+                p["right"] = lt
+            elif rt is not None and lt is None:
+                p["left"] = rt
+        expanded_positions.append(p)
+    tpl["positions"] = expanded_positions
+    return out
+
+
 def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
     """Build a Trimble RoadXML 6.4 string from a corridor spec dict.
 
     Optional pre-processors:
+      - ``subtemplates`` / ``include`` / ``mirror`` / ``both`` in ``spec["templates"]`` are
+        expanded automatically via ``expand_templates``.
       - ``ref_lines``: dict of ``name -> PlanFeature | [(N, E[, Z]), ...]`` for ``"ref"`` nodes.
       - ``daylight``: dict of kwargs passed to ``resolve_daylight(spec, **daylight)`` for
         ``"sideslope": True`` template segments (must include ``target_surface``).
     """
+    spec = expand_templates(spec)
     if ref_lines:
         spec = resolve_reference_lines(spec, ref_lines, step=ref_step)
     if daylight:
@@ -383,7 +522,7 @@ def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
                 '      </EndCoordinate>',
                 '    </Straight>',
             ]
-        else:
+        elif el["tag"] == "Arc":
             angle = math.degrees(el["length"] / el["radius"])
             sign = 1.0 if el["direction"] == "Right" else -1.0
             az1 = (az0 + sign * angle) % 360.0
@@ -407,6 +546,33 @@ def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
                 f'        <East>{e1:.8f}</East>',
                 '      </EndCoordinate>',
                 '    </Arc>',
+            ]
+        else:  # EntrySpiral or ExitSpiral
+            sr_tag = '      <StartRadius />' if el["start_radius"] is None else f'      <StartRadius>{el["start_radius"]:.8f}</StartRadius>'
+            er_tag = '      <EndRadius />' if el["end_radius"] is None else f'      <EndRadius>{el["end_radius"]:.8f}</EndRadius>'
+            r_fin = el["end_radius"] if el["end_radius"] is not None else el["start_radius"]
+            a_param = math.sqrt(r_fin * el["length"])
+            out += [
+                f'    <{el["tag"]}>',
+                '      <KeyinMethod>LengthAndRadius</KeyinMethod>',
+                f'      <StartStation>{s_a:.8f}</StartStation>',
+                f'      <StartAzimuth>{az0:.8f}</StartAzimuth>',
+                '      <StartCoordinate>',
+                f'        <North>{n0:.8f}</North>',
+                f'        <East>{e0:.8f}</East>',
+                '      </StartCoordinate>',
+                f'      <Direction>{el["direction"]}</Direction>',
+                f'      <Length>{el["length"]:.8f}</Length>',
+                sr_tag,
+                er_tag,
+                f'      <AParameter>{a_param:.8f}</AParameter>',
+                f'      <EndStation>{s_b:.8f}</EndStation>',
+                f'      <EndAzimuth>{el["end_az"]:.8f}</EndAzimuth>',
+                '      <EndCoordinate>',
+                f'        <North>{n1:.8f}</North>',
+                f'        <East>{e1:.8f}</East>',
+                '      </EndCoordinate>',
+                f'    </{el["tag"]}>',
             ]
     out.append('  </HorizontalAlignment>')
 
