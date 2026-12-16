@@ -30,8 +30,14 @@ class TinSampler:
 
         if bbox is not None:
             nmin, nmax, emin, emax = bbox
-            in_box = (pts[:, 0] >= nmin) & (pts[:, 0] <= nmax) & (pts[:, 1] >= emin) & (pts[:, 1] <= emax)
-            faces = faces[in_box[faces].any(axis=1)]
+            pf = pts[faces]
+            overlap = (
+                (pf[:, :, 0].max(axis=1) >= nmin)
+                & (pf[:, :, 0].min(axis=1) <= nmax)
+                & (pf[:, :, 1].max(axis=1) >= emin)
+                & (pf[:, :, 1].min(axis=1) <= emax)
+            )
+            faces = faces[overlap]
 
         if len(faces) == 0:
             self._pts = np.zeros((0, 3), dtype=float)

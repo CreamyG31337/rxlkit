@@ -9,6 +9,7 @@ from .builder import (
     write_rxl,
 )
 from .daylight import TinSampler, daylight_ray, daylight_section, resolve_daylight
+from .earthwork import corridor_earthwork, write_earthwork_csv
 from .landxml import (
     LandXMLAlignment,
     LandXMLProfile,

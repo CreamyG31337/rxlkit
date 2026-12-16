@@ -8,7 +8,7 @@ import sys
 
 import numpy as np
 
-from . import builder, junctions, landxml, reports, surfaces, tin
+from . import builder, earthwork, junctions, landxml, reports, surfaces, tin
 from .roadxml import Corridor
 
 
@@ -184,6 +184,39 @@ def cmd_soe(a):
                 f"{r['station_fmt']:>10}  {r['labels']:<14}  {r['side']:<4}  {r['code']:<12}  "
                 f"{r['offset']:+8.3f}  {r['north']:12.3f}  {r['east']:12.3f}  {r['elevation']:9.3f}"
             )
+
+
+def cmd_earthwork(a):
+    c = Corridor.load(a.rxl)
+    og = landxml.read_surface(a.ground)
+    strata = []
+    for spec in (a.strata or []):
+        if ":" not in spec:
+            raise ValueError(f"--strata expects NAME:PATH.xml, got {spec!r}")
+        sname, spath = spec.split(":", 1)
+        strata.append((sname.strip(), landxml.read_surface(spath.strip())))
+    res = earthwork.corridor_earthwork(
+        c,
+        og,
+        step=a.step,
+        offset_step=a.offset_step,
+        strata=strata or None,
+        cut_factor=a.cut_factor,
+        fill_factor=a.fill_factor,
+        curve_adjust=not a.no_curve_adjust,
+        start_station=a.start,
+        end_station=a.end,
+        sta_group=a.sta_group,
+    )
+    t = res["totals"]
+    print(f"{c.name}: Cut {t['cut_vol']:.2f} m3 (adj {t['cut_adj']:.2f}) | "
+          f"Fill {t['fill_vol']:.2f} m3 (adj {t['fill_adj']:.2f}) | Net {t['net_vol']:+.2f} m3"
+          + (" [curve-adjusted]" if t["curve_adjusted"] else " [unadjusted]"))
+    for sname, svol in t["strata_vols"].items():
+        print(f"  stratum {sname}: {svol:.2f} m3")
+    if a.out:
+        earthwork.write_earthwork_csv(a.out, res)
+        print(f"wrote {a.out}: {len(res['stations'])} stations")
 
 
 def _report(path, s, n_features=0):
@@ -384,6 +417,19 @@ def main(argv=None):
     q.add_argument("--codes", help="comma-separated node code filter (e.g. CL,EOP)")
     q.add_argument("--sta-group", type=int, default=1000, help="station grouping (1000 for 1+000, 100 for 10+00)")
     q.set_defaults(fn=cmd_soe)
+
+    q = sub.add_parser("earthwork", help="curve-adjusted corridor AEA earthwork & strata volumes")
+    q.add_argument("rxl"); q.add_argument("ground", help="original ground LandXML surface")
+    q.add_argument("-o", "--out", help="optional station-by-station CSV output path")
+    q.add_argument("--step", type=float, default=2.0, help="station interval (m, default 2.0)")
+    q.add_argument("--offset-step", type=float, default=0.25, help="cross-section offset sampling step (m)")
+    q.add_argument("--strata", action="append", help="stratum NAME:PATH.xml ordered top-to-bottom (repeatable)")
+    q.add_argument("--cut-factor", type=float, default=1.0, help="cut bulkage/swell factor (default 1.0)")
+    q.add_argument("--fill-factor", type=float, default=1.0, help="fill shrinkage/compaction factor (default 1.0)")
+    q.add_argument("--no-curve-adjust", action="store_true", help="disable Pappus centroid curve adjustment")
+    q.add_argument("--start", type=float); q.add_argument("--end", type=float)
+    q.add_argument("--sta-group", type=int, default=1000)
+    q.set_defaults(fn=cmd_earthwork)
 
     a = p.parse_args(argv)
     return a.fn(a) or 0
