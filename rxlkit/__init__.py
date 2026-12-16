@@ -1,5 +1,5 @@
 """rxlkit: read and build Trimble RoadXML (.rxl) corridors and turn them into checked LandXML TIN surfaces."""
-from .builder import build_rxl, write_rxl
+from .builder import build_rxl, resolve_reference_lines, sample_reference_line, write_rxl
 from .landxml import (
     LandXMLAlignment,
     LandXMLProfile,
