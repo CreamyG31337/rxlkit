@@ -1,6 +1,10 @@
-"""Build Trimble RoadXML (.rxl) corridor files from PIs, PVIs, and templates."""
+"""Build Trimble RoadXML (.rxl) corridor files from PIs, PVIs, templates, and reference lines."""
+import copy
 import math
+import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
+
+import numpy as np
 
 
 def _pi_elements(pis, start_station=0.0):
@@ -64,8 +68,203 @@ def _pi_elements(pis, start_station=0.0):
     return elements
 
 
-def build_rxl(spec):
-    """Build a Trimble RoadXML 6.4 string from a corridor spec dict."""
+def sample_reference_line(alignment, ref_obj):
+    """Project a 2D/3D polyline or ``PlanFeature`` onto ``alignment`` as ``(stations, offsets, elevations)``.
+
+    ``ref_obj`` may be a ``PlanFeature`` (with ``.points``) or any sequence of ``(N, E)`` or
+    ``(N, E, Z)`` points. Returns three 1D NumPy arrays sorted by increasing station;
+    ``elevations`` is ``np.nan`` for 2D inputs.
+    """
+    raw = ref_obj.points if hasattr(ref_obj, "points") else ref_obj
+    arr = np.asarray(raw, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] < 2 or len(arr) < 2:
+        raise ValueError("reference line requires at least 2 points of shape (N, 2) or (N, 3)")
+    stas = np.empty(len(arr), dtype=float)
+    offs = np.empty(len(arr), dtype=float)
+    for i in range(len(arr)):
+        stas[i], offs[i] = alignment.station_offset(float(arr[i, 0]), float(arr[i, 1]))
+    zs = arr[:, 2].astype(float) if arr.shape[1] >= 3 else np.full(len(arr), np.nan, dtype=float)
+    order = np.argsort(stas)
+    stas, offs, zs = stas[order], offs[order], zs[order]
+    # Deduplicate stations closer than 1e-6 m
+    keep = np.ones(len(stas), dtype=bool)
+    keep[1:] = np.diff(stas) > 1e-6
+    return stas[keep], offs[keep], zs[keep]
+
+
+def _eval_ref(ref_data, sta, tol=1e-4):
+    stas, offs, zs = ref_data
+    if sta < stas[0] - tol or sta > stas[-1] + tol:
+        return None
+    s_c = float(np.clip(sta, stas[0], stas[-1]))
+    o = float(np.interp(s_c, stas, offs))
+    if np.all(np.isnan(zs)):
+        z = None
+    else:
+        valid = ~np.isnan(zs)
+        z = float(np.interp(s_c, stas[valid], zs[valid]))
+    return o, z
+
+
+def resolve_reference_lines(spec, ref_lines, *, step=None):
+    """Expand template segments containing ``"ref": "<name>"`` into per-station templates
+    driven by external 2D/3D reference polylines.
+
+    Supported ``"ref_mode"`` values on a segment dict:
+      - ``"offset"`` (default): override horizontal distance to match the reference line's
+        offset at each station; elevation still comes from ``slope`` / ``ratio`` / ``v``.
+      - ``"offset_z"`` (or ``"3d"``): override both horizontal offset and elevation to land
+        directly on the 3D reference line.
+      - ``"z"`` (or ``"elevation"``): keep horizontal distance ``h``, override elevation
+        from the 3D reference line.
+
+    Stations outside a reference line's coverage fall back to the segment's default
+    ``h`` / ``v`` / ``slope`` / ``ratio``.
+    """
+    from .roadxml import Alignment, Profile
+
+    if not ref_lines:
+        return copy.deepcopy(spec)
+
+    # Build horizontal + vertical skeleton to reuse exact Alignment & Profile math
+    skel = {
+        "name": spec.get("name", "CORRIDOR"),
+        "station_interval": spec.get("station_interval", 5.0),
+        "horizontal": spec["horizontal"],
+        "vertical": spec.get("vertical", {}),
+    }
+    root = ET.fromstring(build_rxl(skel))
+    al = Alignment(root.find("HorizontalAlignment"))
+    va = root.find("VerticalAlignment")
+    prof = None if va is None else Profile(va)
+
+    projected = {name: sample_reference_line(al, obj) for name, obj in ref_lines.items()}
+
+    tpl = spec.get("templates", {})
+    orig_records = tpl.get("records", {})
+    orig_positions = tpl.get("positions", [])
+    if not orig_positions:
+        return copy.deepcopy(spec)
+
+    # Active station spans where templates are applied
+    pos_sorted = sorted(orig_positions, key=lambda p: float(p["station"]))
+    step_m = float(step if step is not None else spec.get("station_interval", 2.0))
+
+    # Gather all sample stations within active spans (between consecutive non-None positions)
+    sample_set = {round(float(p["station"]), 6) for p in pos_sorted}
+    for p0, p1 in zip(pos_sorted, pos_sorted[1:]):
+        s0, s1 = float(p0["station"]), float(p1["station"])
+        if (p0.get("left") is None and p0.get("right") is None) or (p1.get("left") is None and p1.get("right") is None):
+            continue
+        s = math.ceil(s0 / step_m) * step_m
+        while s < s1 - 1e-6:
+            sample_set.add(round(s, 6))
+            s += step_m
+        for stas, _, _ in projected.values():
+            for rs in stas:
+                if s0 + 0.005 < rs < s1 - 0.005:
+                    sample_set.add(round(float(rs), 6))
+
+    ordered = sorted(sample_set)
+    # Merge stations closer than 5 mm (always preserve original positioning stations)
+    orig_sta_set = {round(float(p["station"]), 6) for p in pos_sorted}
+    stations = []
+    for st in ordered:
+        if not stations or st in orig_sta_set or (st - stations[-1] >= 0.005):
+            stations.append(st)
+
+    def _active_tname(st, side_key):
+        # Exact match first
+        for p in pos_sorted:
+            if abs(float(p["station"]) - st) < 1e-6:
+                return p.get(side_key)
+        # Bracket match
+        for p0, p1 in zip(pos_sorted, pos_sorted[1:]):
+            s0, s1 = float(p0["station"]), float(p1["station"])
+            if s0 < st < s1:
+                if p0.get(side_key) is None or p1.get(side_key) is None:
+                    return None
+                return p0.get(side_key)
+        return None
+
+    def _seg_dv(seg, dh):
+        if "slope" in seg:
+            return dh * (float(seg["slope"]) / 100.0)
+        if "ratio" in seg:
+            return dh / float(seg["ratio"])
+        return float(seg.get("v", 0.0))
+
+    new_records = {}
+    new_positions = []
+
+    for st in stations:
+        zc = 0.0 if prof is None else float(prof.elevation(st))
+        pos_entry = {"station": st, "left": None, "right": None}
+        for side_key, tag in (("left", "L"), ("right", "R")):
+            tname = _active_tname(st, side_key)
+            if tname is None:
+                continue
+            base_segs = orig_records[tname]
+            uses_ref = any("ref" in seg for seg in base_segs)
+            if not uses_ref:
+                new_records[tname] = copy.deepcopy(base_segs)
+                pos_entry[side_key] = tname
+                continue
+
+            cur_off = 0.0
+            cur_z = zc
+            resolved_segs = []
+            for seg in base_segs:
+                s_out = {k: v for k, v in seg.items() if k not in ("ref", "ref_mode")}
+                rname = seg.get("ref")
+                mode = str(seg.get("ref_mode", "offset")).lower()
+                hit = _eval_ref(projected[rname], st) if (rname and rname in projected) else None
+
+                if hit is not None:
+                    ref_off, ref_z = hit
+                    if mode in ("offset", "offset_z", "3d"):
+                        dh = max(abs(ref_off) - cur_off, 1e-4)
+                        s_out["h"] = dh
+                        if mode in ("offset_z", "3d"):
+                            if ref_z is None:
+                                raise ValueError(f"reference line {rname!r} has no Z for ref_mode={mode!r}")
+                            s_out.pop("slope", None)
+                            s_out.pop("ratio", None)
+                            s_out["v"] = ref_z - cur_z
+                    elif mode in ("z", "elevation"):
+                        if ref_z is None:
+                            raise ValueError(f"reference line {rname!r} has no Z for ref_mode={mode!r}")
+                        s_out.pop("slope", None)
+                        s_out.pop("ratio", None)
+                        s_out["v"] = ref_z - cur_z
+                    else:
+                        raise ValueError(f"unknown ref_mode {mode!r}")
+
+                dh_final = float(s_out["h"])
+                dv_final = _seg_dv(s_out, dh_final)
+                cur_off += dh_final
+                cur_z += dv_final
+                resolved_segs.append(s_out)
+
+            r_tname = f"{tname}_S{int(round(st * 100)):06d}_{tag}"
+            new_records[r_tname] = resolved_segs
+            pos_entry[side_key] = r_tname
+
+        new_positions.append(pos_entry)
+
+    out_spec = copy.deepcopy(spec)
+    out_spec["templates"] = {"records": new_records, "positions": new_positions}
+    return out_spec
+
+
+def build_rxl(spec, *, ref_lines=None, ref_step=None):
+    """Build a Trimble RoadXML 6.4 string from a corridor spec dict.
+
+    If ``ref_lines`` is given (a dict of ``name -> PlanFeature | [(N, E[, Z]), ...]``),
+    any template segment with ``"ref": "<name>"`` is resolved against those lines first.
+    """
+    if ref_lines:
+        spec = resolve_reference_lines(spec, ref_lines, step=ref_step)
     name = spec.get("name", "CORRIDOR")
     interval = float(spec.get("station_interval", 5.0))
     horiz = spec["horizontal"]
@@ -286,7 +485,7 @@ def build_rxl(spec):
     return '\n'.join(out) + '\n'
 
 
-def write_rxl(path, spec):
+def write_rxl(path, spec, *, ref_lines=None, ref_step=None):
     """Write a Trimble RoadXML (.rxl) file from a corridor spec dict."""
     with open(path, 'w', encoding='utf-8', newline='\r\n') as fh:
-        fh.write(build_rxl(spec))
+        fh.write(build_rxl(spec, ref_lines=ref_lines, ref_step=ref_step))
