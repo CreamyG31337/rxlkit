@@ -219,6 +219,39 @@ def cmd_earthwork(a):
         print(f"wrote {a.out}: {len(res['stations'])} stations")
 
 
+def cmd_batter(a):
+    c = Corridor.load(a.rxl)
+    pts = []
+    with open(a.csv, "r", encoding="utf-8-sig", newline="") as fh:
+        for row in csv.reader(fh):
+            if not row or row[0].strip().startswith("#"):
+                continue
+            try:
+                pts.append((row[0].strip(), float(row[1]), float(row[2]), float(row[3])))
+            except (ValueError, IndexError):
+                continue
+    res = reports.batter_conformance(
+        c,
+        pts,
+        side=a.side,
+        base_tol=a.base_tol,
+        height_rate=a.height_rate,
+        max_tol=a.max_tol,
+        ref_mode=a.ref,
+        start_station=a.start,
+        end_station=a.end,
+        sta_group=a.sta_group,
+    )
+    s = res["summary"]
+    print(f"{c.name} ({s['side']} batter, ref={s['ref_mode']}): "
+          f"{s['passed']}/{s['total']} PASS ({s['pass_pct']:.1f}%), {s['failed']} FAIL | "
+          f"max |perp| {s['max_abs_perp']*1000:.1f} mm, RMS {s['rms_perp']*1000:.1f} mm")
+    if a.out:
+        reports.write_batter_csv(a.out, res)
+        print(f"wrote {a.out}: {len(res['rows'])} points")
+    return 1 if s["failed"] else 0
+
+
 def _report(path, s, n_features=0):
     q = tin.quality(s.points, s.faces)
     extra = f", {n_features} breaklines" if n_features else ""
@@ -430,6 +463,18 @@ def main(argv=None):
     q.add_argument("--start", type=float); q.add_argument("--end", type=float)
     q.add_argument("--sta-group", type=int, default=1000)
     q.set_defaults(fn=cmd_earthwork)
+
+    q = sub.add_parser("batter", help="height-dependent batter/slope conformance QC from P,N,E,Z CSV")
+    q.add_argument("rxl"); q.add_argument("csv", help="surveyed slope points CSV (ID,N,E,Z)")
+    q.add_argument("--side", default="L", help="corridor side: L or R (default L)")
+    q.add_argument("--base-tol", type=float, default=0.05, help="base perpendicular tolerance in m (default 0.05)")
+    q.add_argument("--height-rate", type=float, default=0.02, help="extra tolerance per m of height (default 0.02)")
+    q.add_argument("--max-tol", type=float, default=None, help="optional maximum tolerance cap in m")
+    q.add_argument("--ref", default="toe", choices=("toe", "top", "cl"), help="height reference line (default toe)")
+    q.add_argument("--start", type=float); q.add_argument("--end", type=float)
+    q.add_argument("--sta-group", type=int, default=1000)
+    q.add_argument("-o", "--out", help="optional per-point CSV output path")
+    q.set_defaults(fn=cmd_batter)
 
     a = p.parse_args(argv)
     return a.fn(a) or 0

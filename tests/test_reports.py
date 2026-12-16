@@ -6,11 +6,13 @@ import pytest
 
 from rxlkit import (
     Corridor,
+    batter_conformance,
     cli,
     corridor_definition,
     format_definition_text,
     key_stations,
     soe_rows,
+    write_batter_csv,
     write_definition_report,
     write_rxl,
     write_soe_csv,
@@ -154,3 +156,63 @@ def test_corridor_definition_report_md_json_xlsx_and_cli(tmp_path: Path):
     import openpyxl
     wb = openpyxl.load_workbook(xlsx_path)
     assert set(wb.sheetnames) == {"Summary", "Horizontal", "Vertical", "Templates", "Superelevation"}
+
+
+def test_batter_conformance_height_dependent_tol_and_cli(tmp_path: Path):
+    """Eastbound cut batter on Left (+North): flat bench 0..5 m at EL 100, then 1H:1V batter
+    rising from (off=-5, EL=100) to (off=-15, EL=110)."""
+    spec = {
+        "name": "BATTER_RD",
+        "station_interval": 10.0,
+        "horizontal": {
+            "start_station": 100.0,
+            "pis": [{"north": 1000.0, "east": 2000.0}, {"north": 1000.0, "east": 2040.0}],
+        },
+        "vertical": {
+            "vpis": [{"station": 100.0, "elevation": 100.0}, {"station": 140.0, "elevation": 100.0}],
+        },
+        "templates": {
+            "records": {
+                "CUT": [
+                    {"h": 5.0, "v": 0.0, "code": "TOE"},
+                    {"h": 10.0, "v": 10.0, "code": "TOP"},
+                ],
+            },
+            "positions": [{"station": 100.0, "both": "CUT"}, {"station": 140.0, "both": "CUT"}],
+        },
+    }
+    rxl_path = tmp_path / "batter.rxl"
+    write_rxl(rxl_path, spec)
+    cor = Corridor.load(rxl_path)
+
+    # On 1H:1V slope, normal is (-1/sqrt2, +1/sqrt2) in (abs_off, z).
+    # Point 1: height 2 m -> tol = 0.05 + 0.02*2 = 0.09 m; exact on slope (off=-7, z=102) -> PASS
+    # Point 2: height 8 m -> tol = 0.05 + 0.02*8 = 0.21 m; 0.15 m perp error -> PASS (passes only because height-dependent!)
+    # Point 3: height 2 m -> tol = 0.09 m; 0.15 m perp error -> FAIL!
+    s2 = 2.0 ** 0.5
+    pts = [
+        ("PT1", 1007.0, 2020.0, 102.0),
+        ("PT2", 1013.0 - 0.15 / s2, 2020.0, 108.0 + 0.15 / s2),
+        ("PT3", 1007.0 - 0.15 / s2, 2020.0, 102.0 + 0.15 / s2),
+    ]
+    res = batter_conformance(cor, pts, side="L", base_tol=0.05, height_rate=0.02, max_tol=0.30, ref_mode="toe")
+    s = res["summary"]
+    assert s["total"] == 3
+    assert s["passed"] == 2
+    assert s["failed"] == 1
+    by_id = {r["point_id"]: r for r in res["rows"]}
+    assert by_id["PT1"]["status"] == "PASS"
+    assert by_id["PT2"]["status"] == "PASS"
+    assert by_id["PT2"]["perp_delta"] == pytest.approx(0.15, abs=1e-3)
+    assert by_id["PT3"]["status"] == "FAIL"
+
+    # CLI test
+    pts_csv = tmp_path / "pts.csv"
+    pts_csv.write_text(
+        "ID,N,E,Z\n" + "\n".join(f"{p[0]},{p[1]:.4f},{p[2]:.4f},{p[3]:.4f}" for p in pts) + "\n",
+        encoding="utf-8",
+    )
+    out_csv = tmp_path / "batter_out.csv"
+    rc = cli.main(["batter", str(rxl_path), str(pts_csv), "--side", "L", "-o", str(out_csv)])
+    assert rc == 1  # non-zero exit code because 1 point failed
+    assert out_csv.exists()
