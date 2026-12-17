@@ -162,3 +162,122 @@ def test_parse_alternative_slope_tags(tmp_path: Path):
     assert rt[0] == pytest.approx((3.5, 99.93), abs=1e-6)
     # -0.80 m at -50% -> h = 1.60 m -> cumulative offset = 5.10 m, z = 99.13
     assert rt[1] == pytest.approx((5.1, 99.13), abs=1e-6)
+
+
+def test_slope_and_vertical_distance_build_round_trip(tmp_path: Path):
+    """Builder emits <SlopeAndVerticalDistance> when v + slope/ratio is given without h."""
+    spec = _base_spec()
+    # Invert 4.0 m flat, then 1H:8V rock wall (ratio=0.125 -> 800%) rising 8.0 m -> h = 1.0 m,
+    # then drop 0.8 m at -50% -> h = 1.6 m.
+    tpl = [
+        {"h": 4.0, "v": 0.0, "code": "TOE"},
+        {"v": 8.0, "ratio": 0.125, "code": "WALL_TOP"},
+        {"v": -0.8, "slope": -50.0, "code": "DITCH"},
+    ]
+    spec["templates"] = {
+        "records": {"CH": tpl},
+        "positions": [
+            {"station": 100.0, "left": "CH", "right": "CH"},
+            {"station": 130.0, "left": "CH", "right": "CH"},
+        ],
+    }
+    xml_text = build_rxl(spec)
+    assert xml_text.count("<SlopeAndVerticalDistance>") == 2
+    rxl_path = tmp_path / "slope_elev.rxl"
+    write_rxl(rxl_path, spec)
+
+    cor = Corridor.load(rxl_path)
+    rt = cor.side(100.0, "R")
+    assert rt[0] == pytest.approx((4.0, 100.0), abs=1e-6)
+    assert rt[1] == pytest.approx((5.0, 108.0), abs=1e-6)
+    assert rt[2] == pytest.approx((6.6, 107.2), abs=1e-6)
+
+    surf = channel_surface(cor, step=5.0, name="SLOPE_ELEV_TIN")
+    assert tin.quality_ok(tin.quality(surf.points, surf.faces))
+
+
+def test_target_elevation_with_slope_and_offset(tmp_path: Path):
+    """Target 'elev' resolves against the vertical profile at each station (both with ratio and with h)."""
+    spec = _base_spec()
+    # Sloped CL: EL 100.0 at 100 -> EL 99.4 at 130 (-2% grade)
+    spec["vertical"]["vpis"] = [
+        {"station": 100.0, "elevation": 100.0},
+        {"station": 130.0, "elevation": 99.4},
+    ]
+    tpl = [
+        {"h": 4.0, "v": 0.0, "code": "TOE"},
+        {"elev": 108.0, "ratio": 0.125, "code": "WALL_TOP"},  # 8.0 m rise @100 (h=1.0), 8.6 m rise @130 (h=1.075)
+        {"h": 3.0, "elev": 108.3, "code": "BENCH_OUT"},       # +0.3 m across 3.0 m bench
+    ]
+    spec["templates"] = {
+        "records": {"WALL": tpl},
+        "positions": [
+            {"station": 100.0, "left": "WALL", "right": "WALL"},
+            {"station": 130.0, "left": "WALL", "right": "WALL"},
+        ],
+    }
+    rxl_path = tmp_path / "target_elev.rxl"
+    write_rxl(rxl_path, spec)
+
+    cor = Corridor.load(rxl_path)
+    r100 = cor.side(100.0, "R")
+    r130 = cor.side(130.0, "R")
+    assert r100[1] == pytest.approx((5.0, 108.0), abs=1e-6)
+    assert r100[2] == pytest.approx((8.0, 108.3), abs=1e-6)
+    assert r130[1] == pytest.approx((5.075, 108.0), abs=1e-6)
+    assert r130[2] == pytest.approx((8.075, 108.3), abs=1e-6)
+
+    surf = channel_surface(cor, step=5.0, name="TARGET_ELEV_TIN")
+    assert tin.quality_ok(tin.quality(surf.points, surf.faces))
+
+
+def test_native_sideslope_xml_round_trip(tmp_path: Path):
+    """Without daylight={...}, 'sideslope': True emits native <SideSlope> RoadXML tags and round-trips."""
+    spec = _base_spec()
+    spec["templates"] = {
+        "records": {
+            "L_TPL": [
+                {"h": 3.5, "slope": -2.0, "code": "EOP"},
+                {"sideslope": True, "cut_ratio": 2.0, "fill_ratio": 2.5, "cut_ditch_width": 1.2, "code": "CATCH"},
+            ],
+            "R_TPL": [
+                {"h": 3.5, "slope": -2.0, "code": "EOP"},
+                {"sideslope": True, "cut_slope": 100.0, "fill_slope": -50.0, "ditch_width": 0.5, "code": "CATCH"},
+            ],
+        },
+        "positions": [
+            {"station": 100.0, "left": "L_TPL", "right": "R_TPL"},
+            {"station": 130.0, "left": "L_TPL", "right": "R_TPL"},
+        ],
+    }
+    xml_text = build_rxl(spec)
+    assert xml_text.count("<SideSlope>") == 2
+    assert "<CutSlope>50.00000000</CutSlope>" in xml_text
+    assert "<FillSlope>-40.00000000</FillSlope>" in xml_text
+    assert "<CutDitchWidth>1.20000000</CutDitchWidth>" in xml_text
+
+    rxl_path = tmp_path / "native_ss.rxl"
+    write_rxl(rxl_path, spec)
+    cor = Corridor.load(rxl_path)
+    lt_segs, rt_segs = cor.templates.at(115.0)
+    assert lt_segs[1].code == "CATCH"
+    assert lt_segs[1].cut_slope == pytest.approx(50.0, abs=1e-6)
+    assert lt_segs[1].fill_slope == pytest.approx(-40.0, abs=1e-6)
+    assert lt_segs[1].cut_ditch_width == pytest.approx(1.2, abs=1e-6)
+    assert rt_segs[1].cut_slope == pytest.approx(100.0, abs=1e-6)
+    assert rt_segs[1].fill_slope == pytest.approx(-50.0, abs=1e-6)
+    assert rt_segs[1].cut_ditch_width == pytest.approx(0.5, abs=1e-6)
+
+
+def test_slope_elev_and_sideslope_zero_validation():
+    spec = _base_spec()
+    spec["templates"] = {
+        "records": {"BAD": [{"v": 2.0, "slope": 0.0, "code": "X"}]},
+        "positions": [{"station": 100.0, "left": "BAD", "right": "BAD"}],
+    }
+    with pytest.raises(ValueError, match="slope cannot be zero"):
+        build_rxl(spec)
+
+    spec["templates"]["records"]["BAD"] = [{"sideslope": True, "cut_ratio": 0.0, "code": "X"}]
+    with pytest.raises(ValueError, match="cut_ratio cannot be zero"):
+        build_rxl(spec)
