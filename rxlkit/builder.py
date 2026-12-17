@@ -452,6 +452,252 @@ def expand_templates(spec):
     return out
 
 
+def _seg_slope_pct(seg, tname):
+    """Return signed cross-slope (%) from a segment dict containing ``slope`` or ``ratio``."""
+    if "slope" in seg:
+        slope_pct = float(seg["slope"])
+    else:
+        ratio = float(seg["ratio"])
+        if abs(ratio) < 1e-12:
+            raise ValueError(f"ratio cannot be zero in template {tname}")
+        slope_pct = 100.0 / ratio
+    return slope_pct
+
+
+def _resolve_target_elevations(spec):
+    """Expand template segments containing target ``elev``/``elevation`` into relative ``v`` per station."""
+    tpl = spec.get("templates", {})
+    orig_records = tpl.get("records", {})
+    orig_positions = tpl.get("positions", [])
+    has_elev = any(
+        ("elev" in seg or "elevation" in seg)
+        for segs in orig_records.values()
+        for seg in segs
+    )
+    if not has_elev or not orig_positions:
+        return spec
+
+    from .roadxml import Profile
+
+    skel = {
+        "name": spec.get("name", "CORRIDOR"),
+        "station_interval": spec.get("station_interval", 5.0),
+        "horizontal": spec["horizontal"],
+        "vertical": spec.get("vertical", {}),
+    }
+    root = ET.fromstring(build_rxl(skel))
+    va = root.find("VerticalAlignment")
+    if va is None:
+        raise ValueError("target 'elev'/'elevation' in templates requires a vertical alignment")
+    prof = Profile(va)
+
+    out = copy.deepcopy(spec)
+    new_records = {
+        k: v for k, v in orig_records.items()
+        if not any("elev" in s or "elevation" in s for s in v)
+    }
+    new_positions = []
+
+    for pos in orig_positions:
+        sta = float(pos["station"])
+        z_cl = float(prof.elevation(sta))
+        npos = dict(pos)
+        for side_key in ("left", "right"):
+            tname = pos.get(side_key)
+            if tname is None or tname not in orig_records:
+                continue
+            segs = orig_records[tname]
+            if not any("elev" in s or "elevation" in s for s in segs):
+                continue
+            resolved_segs = []
+            z_cur = z_cl
+            for seg in segs:
+                s = dict(seg)
+                if "elev" in s or "elevation" in s:
+                    target_z = float(s.pop("elev") if "elev" in s else s.pop("elevation"))
+                    s["v"] = target_z - z_cur
+                    z_cur = target_z
+                elif "v" in s:
+                    z_cur += float(s["v"])
+                elif ("slope" in s or "ratio" in s) and "h" in s:
+                    z_cur += float(s["h"]) * (_seg_slope_pct(s, tname) / 100.0)
+                resolved_segs.append(s)
+            rec_name = f"{tname}_S{sta:.3f}_{side_key[0].upper()}"
+            new_records[rec_name] = resolved_segs
+            npos[side_key] = rec_name
+        new_positions.append(npos)
+
+    out["templates"]["records"] = new_records
+    out["templates"]["positions"] = new_positions
+    return out
+
+
+def _seg_dh_dv(seg, tname):
+    """Return ``(dh, dv)`` for an already-resolved template segment (relative to previous node)."""
+    if seg.get("sideslope"):
+        return 0.0, 0.0
+    if ("slope" in seg or "ratio" in seg) and "h" not in seg and "v" in seg:
+        v = float(seg["v"])
+        slope_pct = _seg_slope_pct(seg, tname)
+        if abs(slope_pct) < 1e-12:
+            raise ValueError(f"slope cannot be zero for SlopeAndVerticalDistance in template {tname}")
+        return abs(v / (slope_pct / 100.0)), v
+    if "slope" in seg or "ratio" in seg:
+        h = float(seg["h"])
+        slope_pct = _seg_slope_pct(seg, tname)
+        return h, h * (slope_pct / 100.0)
+    return float(seg["h"]), float(seg["v"])
+
+
+def _slope_param_pct(seg, slope_key, ratio_key, tname):
+    if slope_key in seg:
+        return float(seg[slope_key])
+    if ratio_key in seg:
+        r = float(seg[ratio_key])
+        if abs(r) < 1e-12:
+            raise ValueError(f"{ratio_key} cannot be zero in template {tname}")
+        return 100.0 / r
+    raise ValueError(f"slope_slope segment in {tname} requires '{slope_key}' or '{ratio_key}'")
+
+
+def _resolve_slope_slope_segs(segs, tname, z_cl=0.0):
+    """Resolve ``"slope_slope": True`` segments in a single template list into standard ``(h, v)`` segments."""
+    out = []
+    # Track placed nodes as (offset_from_CL, elev): index 0 is CL
+    nodes = [("CL", 0.0, z_cl)]
+    by_code = {"CL": (0.0, z_cl)}
+
+    def _lookup_node(code_key, idx_key, default_prev=False):
+        if code_key in seg:
+            c = str(seg[code_key])
+            if c not in by_code:
+                raise ValueError(f"slope_slope in {tname}: node code '{c}' not found before this segment")
+            return by_code[c]
+        if idx_key in seg:
+            idx = int(seg[idx_key])
+            return nodes[idx][1], nodes[idx][2]
+        if default_prev:
+            return nodes[-1][1], nodes[-1][2]
+        raise ValueError(f"slope_slope in {tname} requires '{code_key}', '{idx_key}', or explicit target point")
+
+    for seg in segs:
+        if not seg.get("slope_slope"):
+            dh, dv = _seg_dh_dv(seg, tname)
+            h_new = nodes[-1][1] + dh
+            z_new = nodes[-1][2] + dv
+            code = str(seg.get("code", ""))
+            nodes.append((code, h_new, z_new))
+            if code:
+                by_code[code] = (h_new, z_new)
+            out.append(seg)
+            continue
+
+        h1, z1 = _lookup_node("from_code", "from_index", default_prev=True)
+        if "to_offset" in seg:
+            h2 = float(seg["to_offset"])
+            if "to_elev" in seg:
+                z2 = float(seg["to_elev"])
+            elif "to_v" in seg:
+                z2 = z_cl + float(seg["to_v"])
+            else:
+                raise ValueError(f"slope_slope in {tname} with 'to_offset' requires 'to_elev' or 'to_v'")
+        else:
+            h2, z2 = _lookup_node("to_code", "to_index", default_prev=False)
+
+        m1 = _slope_param_pct(seg, "slope1", "ratio1", tname) / 100.0
+        m2 = _slope_param_pct(seg, "slope2", "ratio2", tname) / 100.0
+        if abs(m1 - m2) < 1e-12:
+            raise ValueError(f"slope_slope in {tname} has parallel slopes ({m1 * 100:.4g}% == {m2 * 100:.4g}%)")
+
+        h_int = ((z2 - z1) + m1 * h1 - m2 * h2) / (m1 - m2)
+        z_int = z1 + m1 * (h_int - h1)
+        dh = h_int - nodes[-1][1]
+        dv = z_int - nodes[-1][2]
+
+        resolved = {
+            k: v for k, v in seg.items()
+            if k not in (
+                "slope_slope", "from_code", "from_index", "to_code", "to_index",
+                "to_offset", "to_elev", "to_v", "slope1", "ratio1", "slope2", "ratio2",
+            )
+        }
+        resolved["h"] = dh
+        resolved["v"] = dv
+        code = str(resolved.get("code", ""))
+        nodes.append((code, h_int, z_int))
+        if code:
+            by_code[code] = (h_int, z_int)
+        out.append(resolved)
+    return out
+
+
+def _resolve_slope_slope(spec):
+    """Expand ``"slope_slope": True`` template segments into standard ``(h, v)`` segments."""
+    tpl = spec.get("templates", {})
+    orig_records = tpl.get("records", {})
+    orig_positions = tpl.get("positions", [])
+    has_ss = any(
+        seg.get("slope_slope")
+        for segs in orig_records.values()
+        for seg in segs
+    )
+    if not has_ss:
+        return spec
+
+    needs_profile = any(
+        seg.get("slope_slope") and "to_elev" in seg
+        for segs in orig_records.values()
+        for seg in segs
+    )
+
+    out = copy.deepcopy(spec)
+    if not needs_profile:
+        out["templates"]["records"] = {
+            tname: _resolve_slope_slope_segs(segs, tname, z_cl=0.0)
+            for tname, segs in orig_records.items()
+        }
+        return out
+
+    from .roadxml import Profile
+
+    skel = {
+        "name": spec.get("name", "CORRIDOR"),
+        "station_interval": spec.get("station_interval", 5.0),
+        "horizontal": spec["horizontal"],
+        "vertical": spec.get("vertical", {}),
+    }
+    root = ET.fromstring(build_rxl(skel))
+    va = root.find("VerticalAlignment")
+    if va is None:
+        raise ValueError("slope_slope with 'to_elev' requires a vertical alignment")
+    prof = Profile(va)
+
+    new_records = {
+        k: v for k, v in orig_records.items()
+        if not any(s.get("slope_slope") for s in v)
+    }
+    new_positions = []
+    for pos in orig_positions:
+        sta = float(pos["station"])
+        z_cl = float(prof.elevation(sta))
+        npos = dict(pos)
+        for side_key in ("left", "right"):
+            tname = pos.get(side_key)
+            if tname is None or tname not in orig_records:
+                continue
+            segs = orig_records[tname]
+            if not any(s.get("slope_slope") for s in segs):
+                continue
+            rec_name = f"{tname}_SS{sta:.3f}_{side_key[0].upper()}"
+            new_records[rec_name] = _resolve_slope_slope_segs(segs, tname, z_cl=z_cl)
+            npos[side_key] = rec_name
+        new_positions.append(npos)
+
+    out["templates"]["records"] = new_records
+    out["templates"]["positions"] = new_positions
+    return out
+
+
 def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
     """Build a Trimble RoadXML 6.4 string from a corridor spec dict.
 
@@ -459,12 +705,19 @@ def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
       - ``subtemplates`` / ``include`` / ``mirror`` / ``both`` in ``spec["templates"]`` are
         expanded automatically via ``expand_templates``.
       - ``ref_lines``: dict of ``name -> PlanFeature | [(N, E[, Z]), ...]`` for ``"ref"`` nodes.
+      - Target ``elev`` / ``elevation`` on template segments (with ``slope``/``ratio`` or ``h``)
+        are resolved against the vertical alignment at each template station.
+      - ``"slope_slope": True`` segments solve the 2D intersection of two slopes projected from
+        two template nodes (or an explicit ``to_offset`` + ``to_elev``/``to_v`` anchor).
       - ``daylight``: dict of kwargs passed to ``resolve_daylight(spec, **daylight)`` for
         ``"sideslope": True`` template segments (must include ``target_surface``).
+        Without ``daylight``, ``"sideslope": True`` emits native ``<SideSlope>`` RoadXML tags.
     """
     spec = expand_templates(spec)
     if ref_lines:
         spec = resolve_reference_lines(spec, ref_lines, step=ref_step)
+    spec = _resolve_target_elevations(spec)
+    spec = _resolve_slope_slope(spec)
     if daylight:
         from .daylight import resolve_daylight
         spec = resolve_daylight(spec, **daylight)
@@ -657,15 +910,58 @@ def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
             ro_val = seg.get("rollover_grade")
             ro_tag = '      <RolloverGrade />' if ro_val is None else f'      <RolloverGrade>{float(ro_val):.8f}</RolloverGrade>'
             gap_str = "true" if seg.get("gap") else "false"
-            if "slope" in seg or "ratio" in seg:
+            if seg.get("sideslope"):
+                cut_val = seg.get("cut_slope")
+                if cut_val is None and seg.get("cut_ratio") is not None:
+                    cr = float(seg["cut_ratio"])
+                    if abs(cr) < 1e-12:
+                        raise ValueError(f"cut_ratio cannot be zero in template {tname}")
+                    cut_val = 100.0 / abs(cr)
+                fill_val = seg.get("fill_slope")
+                if fill_val is None and seg.get("fill_ratio") is not None:
+                    fr = float(seg["fill_ratio"])
+                    if abs(fr) < 1e-12:
+                        raise ValueError(f"fill_ratio cannot be zero in template {tname}")
+                    fill_val = -100.0 / abs(fr)
+                ditch_val = seg.get("cut_ditch_width", seg.get("ditch_width"))
+                out += [
+                    '    <SideSlope>',
+                    f'      <Code>{code}</Code>',
+                    f'      <ApplySuperelevation>{se_str}</ApplySuperelevation>',
+                    f'      <ApplyWidening>{w_str}</ApplyWidening>',
+                ]
+                if cut_val is not None:
+                    out.append(f'      <CutSlope>{float(cut_val):.8f}</CutSlope>')
+                if fill_val is not None:
+                    out.append(f'      <FillSlope>{float(fill_val):.8f}</FillSlope>')
+                if ditch_val is not None:
+                    out.append(f'      <CutDitchWidth>{float(ditch_val):.8f}</CutDitchWidth>')
+                out += [
+                    f'      <ApplyRollover>{ro_str}</ApplyRollover>',
+                    ro_tag,
+                    f'      <CreateGap>{gap_str}</CreateGap>',
+                    '    </SideSlope>',
+                ]
+            elif ("slope" in seg or "ratio" in seg) and "h" not in seg and "v" in seg:
+                v = float(seg["v"])
+                slope_pct = _seg_slope_pct(seg, tname)
+                if abs(slope_pct) < 1e-12:
+                    raise ValueError(f"slope cannot be zero for SlopeAndVerticalDistance in template {tname}")
+                out += [
+                    '    <SlopeAndVerticalDistance>',
+                    f'      <Code>{code}</Code>',
+                    f'      <ApplySuperelevation>{se_str}</ApplySuperelevation>',
+                    f'      <ApplyWidening>{w_str}</ApplyWidening>',
+                    f'      <CrossSlope>{slope_pct:.8f}</CrossSlope>',
+                    f'      <VerticalDistance>{v:.8f}</VerticalDistance>',
+                    f'      <ApplyRollover>{ro_str}</ApplyRollover>',
+                    ro_tag,
+                    f'      <CreateGap>{gap_str}</CreateGap>',
+                    '    </SlopeAndVerticalDistance>',
+                ]
+            elif "slope" in seg or "ratio" in seg:
                 h = float(seg["h"])
-                if "slope" in seg:
-                    slope_pct = float(seg["slope"])
-                else:
-                    ratio = float(seg["ratio"])
-                    if abs(ratio) < 1e-12:
-                        raise ValueError(f"ratio cannot be zero in template {tname}")
-                    slope_pct = 100.0 / ratio
+                slope_pct = _seg_slope_pct(seg, tname)
                 out += [
                     '    <CrossSlopeAndOffset>',
                     f'      <Code>{code}</Code>',
