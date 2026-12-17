@@ -281,3 +281,85 @@ def test_slope_elev_and_sideslope_zero_validation():
     spec["templates"]["records"]["BAD"] = [{"sideslope": True, "cut_ratio": 0.0, "code": "X"}]
     with pytest.raises(ValueError, match="cut_ratio cannot be zero"):
         build_rxl(spec)
+
+
+def test_slope_slope_two_nodes_and_v_ditch(tmp_path: Path):
+    """Slope/Slope solves the exact 2D intersection of two slopes (previous node + explicit anchor or node code)."""
+    spec = _base_spec()
+    # Flat CL EL 100.0 at Sta 100:
+    # 1) SHOULDER at h=4.0, z=100.0
+    # 2) DITCH_BOT: from SHOULDER (4.0, 100.0) at -50% (-2H:1V) intersecting anchor (10.0, 100.0) at +50% (+2H:1V)
+    #    Lines: z = 100 - 0.5*(h - 4) and z = 100 + 0.5*(h - 10) -> h* = 7.0, z* = 98.5
+    # 3) Backslope up to (10.0, 100.0)
+    tpl = [
+        {"h": 4.0, "v": 0.0, "code": "SHLD"},
+        {"slope_slope": True, "ratio1": -2.0, "to_offset": 10.0, "to_v": 0.0, "ratio2": 2.0, "code": "DITCH_BOT"},
+        {"h": 3.0, "v": 1.5, "code": "BACKSLOPE"},
+    ]
+    spec["templates"] = {
+        "records": {"DITCH": tpl},
+        "positions": [
+            {"station": 100.0, "left": "DITCH", "right": "DITCH"},
+            {"station": 130.0, "left": "DITCH", "right": "DITCH"},
+        ],
+    }
+    rxl_path = tmp_path / "slope_slope.rxl"
+    write_rxl(rxl_path, spec)
+
+    cor = Corridor.load(rxl_path)
+    rt = cor.side(100.0, "R")
+    assert rt[0] == pytest.approx((4.0, 100.0), abs=1e-6)
+    assert rt[1] == pytest.approx((7.0, 98.5), abs=1e-6)
+    assert rt[2] == pytest.approx((10.0, 100.0), abs=1e-6)
+
+    surf = channel_surface(cor, step=5.0, name="SLOPE_SLOPE_TIN")
+    assert tin.quality_ok(tin.quality(surf.points, surf.faces))
+
+
+def test_slope_slope_by_node_code_and_target_elev(tmp_path: Path):
+    """Slope/Slope supports referencing an earlier node by code ('CL') and per-station 'to_elev'."""
+    spec = _base_spec()
+    # Sloped CL: EL 100.0 at 100 -> EL 103.0 at 130
+    spec["vertical"]["vpis"] = [
+        {"station": 100.0, "elevation": 100.0},
+        {"station": 130.0, "elevation": 103.0},
+    ]
+    # Node 1 = EOP at (4.0, z_cl) going down at -50% (m1=-0.5)
+    # Node 2 = (10.0, EL 104.0) going down-left at +50% (m2=+0.5)
+    # At Sta 100 (z_cl=100): (104-100) + (-0.5)*4 - 0.5*10 = 4 - 2 - 5 = -3; /(-1) -> h*=3.0? Wait:
+    # Let's check: z1 = 100 - 0.5*(h - 4), z2 = 104 + 0.5*(h - 10) -> 100 - 0.5h + 2 = 104 + 0.5h - 5 -> 102 - 0.5h = 99 + 0.5h -> h* = 3.0!
+    # Use to_offset=12.0, to_elev=102.0 -> at Sta 100: 102 - 0.5h = 102 + 0.5h - 6 -> h* = 6.0, z* = 99.0
+    # At Sta 130 (z_cl=103): 105 - 0.5h = 96 + 0.5h -> h* = 9.0, z* = 100.5
+    tpl = [
+        {"h": 4.0, "v": 0.0, "code": "EOP"},
+        {"slope_slope": True, "from_code": "EOP", "slope1": -50.0,
+         "to_offset": 12.0, "to_elev": 102.0, "slope2": 50.0, "code": "INT"},
+    ]
+    spec["templates"] = {
+        "records": {"T": tpl},
+        "positions": [
+            {"station": 100.0, "left": "T", "right": "T"},
+            {"station": 130.0, "left": "T", "right": "T"},
+        ],
+    }
+    rxl_path = tmp_path / "ss_elev.rxl"
+    write_rxl(rxl_path, spec)
+
+    cor = Corridor.load(rxl_path)
+    assert cor.side(100.0, "R")[1] == pytest.approx((6.0, 99.0), abs=1e-6)
+    assert cor.side(130.0, "R")[1] == pytest.approx((9.0, 100.5), abs=1e-6)
+
+
+def test_slope_slope_parallel_raises():
+    spec = _base_spec()
+    spec["templates"] = {
+        "records": {
+            "BAD": [
+                {"h": 4.0, "v": 0.0, "code": "EOP"},
+                {"slope_slope": True, "slope1": -50.0, "to_code": "CL", "slope2": -50.0, "code": "X"},
+            ]
+        },
+        "positions": [{"station": 100.0, "left": "BAD", "right": "BAD"}],
+    }
+    with pytest.raises(ValueError, match="parallel slopes"):
+        build_rxl(spec)
