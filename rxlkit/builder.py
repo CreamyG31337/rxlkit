@@ -698,13 +698,15 @@ def _resolve_slope_slope(spec):
     return out
 
 
-def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
+def build_rxl(spec, *, ref_lines=None, ref_step=None, surfaces=None, surface_step=None, daylight=None):
     """Build a Trimble RoadXML 6.4 string from a corridor spec dict.
 
     Optional pre-processors:
       - ``subtemplates`` / ``include`` / ``mirror`` / ``both`` in ``spec["templates"]`` are
         expanded automatically via ``expand_templates``.
       - ``ref_lines``: dict of ``name -> PlanFeature | [(N, E[, Z]), ...]`` for ``"ref"`` nodes.
+      - ``surfaces``: dict of ``name -> Surface | TinSampler`` for ``"conditional": True``
+        and ``"surface": "<name>"`` (drape) template instructions.
       - Target ``elev`` / ``elevation`` on template segments (with ``slope``/``ratio`` or ``h``)
         are resolved against the vertical alignment at each template station.
       - ``"slope_slope": True`` segments solve the 2D intersection of two slopes projected from
@@ -713,11 +715,15 @@ def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
         ``"sideslope": True`` template segments (must include ``target_surface``).
         Without ``daylight``, ``"sideslope": True`` emits native ``<SideSlope>`` RoadXML tags.
     """
+    from .template_rules import resolve_conditionals, resolve_surface_drapes
+
     spec = expand_templates(spec)
     if ref_lines:
         spec = resolve_reference_lines(spec, ref_lines, step=ref_step)
+    spec = resolve_conditionals(spec, surfaces=surfaces, step=surface_step)
     spec = _resolve_target_elevations(spec)
     spec = _resolve_slope_slope(spec)
+    spec = resolve_surface_drapes(spec, surfaces=surfaces, step=surface_step)
     if daylight:
         from .daylight import resolve_daylight
         spec = resolve_daylight(spec, **daylight)
@@ -1033,7 +1039,16 @@ def build_rxl(spec, *, ref_lines=None, ref_step=None, daylight=None):
     return '\n'.join(out) + '\n'
 
 
-def write_rxl(path, spec, *, ref_lines=None, ref_step=None, daylight=None):
+def write_rxl(path, spec, *, ref_lines=None, ref_step=None, surfaces=None, surface_step=None, daylight=None):
     """Write a Trimble RoadXML (.rxl) file from a corridor spec dict."""
     with open(path, 'w', encoding='utf-8', newline='\r\n') as fh:
-        fh.write(build_rxl(spec, ref_lines=ref_lines, ref_step=ref_step, daylight=daylight))
+        fh.write(
+            build_rxl(
+                spec,
+                ref_lines=ref_lines,
+                ref_step=ref_step,
+                surfaces=surfaces,
+                surface_step=surface_step,
+                daylight=daylight,
+            )
+        )

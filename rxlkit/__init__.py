@@ -47,5 +47,6 @@ from .reports import (
 from .roadxml import Alignment, Corridor, Profile, Segment, SuperelevationTable, Templates
 from .stations import excel_sta_format, fmt_sta, parse_sta
 from .surfaces import channel_surface, corridor_features, wall_features, wall_surface
+from .template_rules import resolve_conditionals, resolve_surface_drapes
 
 __version__ = "0.1.0"
