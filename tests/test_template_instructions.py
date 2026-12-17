@@ -162,3 +162,51 @@ def test_parse_alternative_slope_tags(tmp_path: Path):
     assert rt[0] == pytest.approx((3.5, 99.93), abs=1e-6)
     # -0.80 m at -50% -> h = 1.60 m -> cumulative offset = 5.10 m, z = 99.13
     assert rt[1] == pytest.approx((5.1, 99.13), abs=1e-6)
+
+
+def test_parse_distance_and_grade(tmp_path: Path):
+    """Reader accepts TBC RoadXML 6.4 DistanceAndGrade (and GradeAndVerticalDistance) tags."""
+    spec = _base_spec()
+    spec["templates"] = {
+        "records": {"T": [{"h": 3.5, "v": -0.07, "code": "EOR"}]},
+        "positions": [
+            {"station": 100.0, "left": "T", "right": "T"},
+            {"station": 130.0, "left": "T", "right": "T"},
+        ],
+    }
+    xml_text = build_rxl(spec).replace(
+        "<DistanceAndVerticalDistance>\n"
+        "      <Code>EOR</Code>\n"
+        "      <ApplySuperelevation>false</ApplySuperelevation>\n"
+        "      <ApplyWidening>false</ApplyWidening>\n"
+        "      <HorizontalDistance>3.50000000</HorizontalDistance>\n"
+        "      <VerticalDistance>-0.07000000</VerticalDistance>\n"
+        "      <ApplyRollover>false</ApplyRollover>\n"
+        "      <RolloverGrade />\n"
+        "      <CreateGap>false</CreateGap>\n"
+        "    </DistanceAndVerticalDistance>",
+        "<DistanceAndGrade>\n"
+        "      <Code>EOR</Code>\n"
+        "      <ApplySuperelevation>false</ApplySuperelevation>\n"
+        "      <ApplyWidening>false</ApplyWidening>\n"
+        "      <HorizontalDistance>3.25</HorizontalDistance>\n"
+        "      <Grade>2.00000000</Grade>\n"
+        "      <ApplyRollover>false</ApplyRollover>\n"
+        "      <RolloverGrade />\n"
+        "      <CreateGap>false</CreateGap>\n"
+        "    </DistanceAndGrade>\n"
+        "    <GradeAndVerticalDistance>\n"
+        "      <Code>SHLD</Code>\n"
+        "      <Grade>-4.0</Grade>\n"
+        "      <VerticalDistance>-0.04</VerticalDistance>\n"
+        "    </GradeAndVerticalDistance>",
+    )
+    rxl_path = tmp_path / "dist_grade.rxl"
+    rxl_path.write_text(xml_text, encoding="utf-8")
+
+    cor = Corridor.load(rxl_path)
+    rt = cor.side(100.0, "R")
+    # 3.25 m at +2.0% -> v = +0.065 -> z = 100.065
+    assert rt[0] == pytest.approx((3.25, 100.065), abs=1e-6)
+    # -0.04 m at -4.0% -> h = 1.00 m -> offset = 4.25 m, z = 100.025
+    assert rt[1] == pytest.approx((4.25, 100.025), abs=1e-6)
