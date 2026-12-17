@@ -290,7 +290,7 @@ def _parse_segment(d, tpl_name):
     if tag == "DistanceAndVerticalDistance":
         return Segment(code, _f(d, "HorizontalDistance"), _f(d, "VerticalDistance"), **kw)
 
-    if tag in ("CrossSlopeAndOffset", "DistanceAndSlope", "SlopeAndOffset"):
+    if tag in ("CrossSlopeAndOffset", "DistanceAndSlope", "SlopeAndOffset", "DistanceAndGrade", "GradeAndOffset"):
         h_txt = d.findtext("HorizontalDistance")
         if h_txt is None:
             h_txt = d.findtext("Offset")
@@ -308,7 +308,7 @@ def _parse_segment(d, tpl_name):
         v = h * (slope_pct / 100.0)
         return Segment(code, h, v, **kw)
 
-    if tag in ("SlopeAndVerticalDistance", "CrossSlopeAndVerticalDistance"):
+    if tag in ("SlopeAndVerticalDistance", "CrossSlopeAndVerticalDistance", "GradeAndVerticalDistance"):
         v = _f(d, "VerticalDistance")
         s_txt = d.findtext("CrossSlope") or d.findtext("Slope") or d.findtext("Grade")
         if s_txt is None:
